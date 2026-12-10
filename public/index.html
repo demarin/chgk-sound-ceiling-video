@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ЧТО? ГДЕ? КОГДА? · Пульт оператора</title>
+  <link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+  <header class="studio-header">
+    <div class="header-top-row">
+      <div class="brand-cluster">
+        <div class="brand-title-row">
+          <span class="brand-owl-mark" aria-hidden="true">◈</span>
+          <h1 class="brand-title">ЧТО? ГДЕ? КОГДА? · ПУЛЬТ ОПЕРАТОРА</h1>
+        </div>
+        <div class="status-badges">
+          <span id="audio-status-badge" class="status-badge is-standby">Аудио: Ожидает клика</span>
+          <span id="media-count-badge" class="status-badge">Медиафайлы: 0 аудио / 0 видео</span>
+          <button id="btn-refresh-media" type="button" class="btn-subtle">↻ Обновить media/</button>
+        </div>
+      </div>
+
+      <section class="now-playing-panel" aria-label="Текущий сигнал и таймер">
+        <div class="now-playing-meta">
+          <div class="now-playing-texts">
+            <div id="now-playing-title" class="now-playing-title">Ожидание · Потолок: Фоновый цикл</div>
+            <div id="now-playing-subtitle" class="now-playing-subtitle">Нажмите любую кнопку сигнала или горячую клавишу</div>
+          </div>
+          <div id="now-playing-timer" class="now-playing-timer">00:00.0 / 00:00.0</div>
+        </div>
+        <div id="now-playing-progress-bar" class="now-playing-progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div id="now-playing-progress-fill" class="now-playing-progress-fill"></div>
+        </div>
+      </section>
+
+      <section class="scoreboard-panel" aria-label="Счёт игры">
+        <div class="score-team score-team--znatoki">
+          <span class="score-team-name">Знатоки</span>
+          <div class="score-controls">
+            <button id="score-znatoki-dec" type="button" class="btn-score" aria-label="Уменьшить счёт знатоков">−</button>
+            <span id="score-znatoki-val" class="score-val">0</span>
+            <button id="score-znatoki-inc" type="button" class="btn-score" aria-label="Увеличить счёт знатоков">+</button>
+          </div>
+        </div>
+        <span class="score-colon" aria-hidden="true">:</span>
+        <div class="score-team score-team--viewers">
+          <span class="score-team-name">Телезрители</span>
+          <div class="score-controls">
+            <button id="score-viewers-dec" type="button" class="btn-score" aria-label="Уменьшить счёт телезрителей">−</button>
+            <span id="score-viewers-val" class="score-val">0</span>
+            <button id="score-viewers-inc" type="button" class="btn-score" aria-label="Увеличить счёт телезрителей">+</button>
+          </div>
+        </div>
+        <button id="btn-score-reset" type="button" class="btn-subtle btn-score-reset" title="Сбросить счёт на 0:0">Сброс</button>
+      </section>
+    </div>
+
+    <div class="header-controls-row">
+      <div class="slider-group">
+        <label for="slider-master-volume" class="slider-label">
+          Громкость <strong id="label-master-volume" class="slider-value">90%</strong>
+        </label>
+        <input id="slider-master-volume" type="range" min="0" max="100" step="1" value="90">
+      </div>
+
+      <div class="slider-group">
+        <label for="slider-fade-duration" class="slider-label">
+          Кроссфейд <strong id="label-fade-duration" class="slider-value">700 мс</strong>
+        </label>
+        <input id="slider-fade-duration" type="range" min="200" max="2500" step="50" value="700">
+      </div>
+
+      <label class="hotkey-toggle">
+        <input id="toggle-hotkeys" type="checkbox" checked>
+        <span>Горячие клавиши</span>
+      </label>
+
+      <div class="master-actions">
+        <button id="btn-open-projector" type="button" class="btn-projector">ОТКРЫТЬ ОКНО ПРОЕКТОРА</button>
+        <button id="btn-panic-stop" type="button" class="btn-panic">ЗАТУХАНИЕ / СТОП ВСЁ (Esc)</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="studio-main">
+    <section class="primary-deck" aria-label="Основные игровые сигналы и превью потолка">
+      <div id="cue-zone-primary" class="cue-zone-primary"></div>
+
+      <aside class="preview-dock" aria-label="Превью потолка">
+        <div class="preview-dock-header">
+          <span class="preview-dock-title">ПРЕВЬЮ ПОТОЛКА</span>
+          <span id="ceiling-preview-label" class="ceiling-preview-label">Фон (Idle)</span>
+        </div>
+        <div id="ceiling-preview-stage" class="ceiling-preview-stage"></div>
+        <p class="preview-dock-hint">
+          Повторный клик по активному сигналу — плавный Fade Out в фон. Клик по другому — одновременный Crossfade.
+        </p>
+      </aside>
+    </section>
+
+    <section id="cue-zone-secondary" class="cue-zone-secondary" aria-label="Дополнительные зоны игры"></section>
+  </main>
+
+  <script type="module" src="/js/operator-app.js"></script>
+</body>
+</html>

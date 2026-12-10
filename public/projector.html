@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ЧГК · Потолочный проектор</title>
+  <style>
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background: #000000;
+      color: #f8fafc;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      user-select: none;
+    }
+
+    body.cursor-hidden,
+    body.cursor-hidden * {
+      cursor: none !important;
+    }
+
+    #projector-stage {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      background: #000000;
+      overflow: hidden;
+    }
+
+    #projector-hud {
+      position: fixed;
+      left: 50%;
+      bottom: 24px;
+      transform: translateX(-50%);
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 10px 16px;
+      border-radius: 999px;
+      background: rgba(10, 13, 20, 0.86);
+      border: 1px solid rgba(229, 184, 75, 0.35);
+      backdrop-filter: blur(10px);
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.7);
+      font-size: 13px;
+      line-height: 1.2;
+      white-space: nowrap;
+      transition: opacity 280ms ease, transform 280ms ease;
+    }
+
+    #projector-hud.is-hidden {
+      opacity: 0;
+      pointer-events: none;
+      transform: translate(-50%, 16px);
+    }
+
+    #projector-sync-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: #34d399;
+      font-weight: 600;
+    }
+
+    #projector-sync-status.is-reconnecting {
+      color: #f59e0b;
+    }
+
+    .hud-sep {
+      width: 1px;
+      height: 16px;
+      background: rgba(148, 163, 184, 0.3);
+    }
+
+    #projector-mode-label {
+      color: #e5b84b;
+      font-weight: 600;
+      max-width: 340px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    #btn-fullscreen {
+      appearance: none;
+      border: 1px solid rgba(229, 184, 75, 0.5);
+      background: rgba(229, 184, 75, 0.14);
+      color: #fef3c7;
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 150ms ease, border-color 150ms ease;
+    }
+
+    #btn-fullscreen:hover {
+      background: rgba(229, 184, 75, 0.28);
+      border-color: #e5b84b;
+    }
+  </style>
+</head>
+<body>
+  <div id="projector-stage" aria-label="Полотно потолочной проекции"></div>
+
+  <aside id="projector-hud" role="status" aria-live="polite">
+    <span id="projector-sync-status">● Синхронизировано с пультом</span>
+    <span class="hud-sep" aria-hidden="true"></span>
+    <span id="projector-mode-label">Фон (Idle)</span>
+    <span class="hud-sep" aria-hidden="true"></span>
+    <button id="btn-fullscreen" type="button">На весь экран (F11 / Двойной клик)</button>
+  </aside>
+
+  <script type="module" src="/js/projector-app.js"></script>
+</body>
+</html>
