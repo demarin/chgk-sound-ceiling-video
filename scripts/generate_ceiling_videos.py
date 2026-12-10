@@ -820,21 +820,6 @@ def shader_black_box(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
     ) * g.wide_mask[:, :, None]
 
 
-def shader_prop_bring(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
-    p1 = TAU * tau
-    u = g.x_row * 0.85 - g.y_col * 0.52
-    v = g.x_row * 0.52 + g.y_col * 0.85
-    ribbon1 = np.exp(-(((v - 0.22 * np.sin(u * 2.4 - p1)) / 0.15) ** 2))
-    ribbon2 = np.exp(-(((v + 0.18 + 0.20 * np.cos(u * 2.0 - p1)) / 0.13) ** 2))
-    striations = 0.65 + 0.35 * np.sin(u * 9.0 - p1 * 2.0)
-
-    field = (
-        (ribbon1 * striations)[:, :, None] * _rgb(1.0, 0.86, 0.54) * 1.05
-        + ribbon2[:, :, None] * _rgb(0.95, 0.72, 0.34) * 0.70
-    )
-    return field * g.wide_mask[:, :, None]
-
-
 # ==============================================================================
 # 4. CORRECT ANSWERS (Aurora, Champagne Bokeh, Big-Band Spotlights, Shooting Stars)
 # ==============================================================================
@@ -1242,7 +1227,6 @@ VIDEO_SPECS: List[Tuple[str, float, Callable[[GridGeometry, float, float], np.nd
     ("minute_60", 63.0, shader_timer_60),
     ("blitz_20", 24.0, shader_timer_20),
     ("black_box", 10.0, shader_black_box),
-    ("prop_bring", 10.0, shader_prop_bring),
     ("correct_1", 8.0, shader_correct_1),
     ("correct_2", 8.0, shader_correct_2),
     ("correct_3", 8.0, shader_correct_3),

@@ -164,9 +164,9 @@ describe("Catalog (public/js/catalog.js)", () => {
     });
   });
 
-  it("exports 23 frozen cues with unique IDs, unique hotkeys, valid presets, and exact timer beeps", () => {
+  it("exports 22 frozen cues with unique IDs, unique hotkeys, valid presets, and exact timer beeps", () => {
     assert.equal(Object.isFrozen(CUES), true);
-    assert.equal(CUES.length, 23);
+    assert.equal(CUES.length, 22);
 
     const allowedVariants = new Set(["default", "timer", "correct", "wrong", "gold", "special"]);
     const allowedVisualPresets = new Set([
@@ -233,7 +233,7 @@ describe("Catalog (public/js/catalog.js)", () => {
   });
 
   it("provides accurate lookup via CUE_BY_ID, getCueById, and getCuesByCategory", () => {
-    assert.equal(CUE_BY_ID.size, 23);
+    assert.equal(CUE_BY_ID.size, 22);
     assert.equal(getCueById("volchok")?.hotkey, "KeyV");
     assert.equal(getCueById("correct_4")?.hotkey, "Digit4");
     assert.equal(getCueById("correct_4")?.category, "answers");
@@ -246,16 +246,22 @@ describe("Catalog (public/js/catalog.js)", () => {
     assert.equal(CUE_BY_ID.has("sector_13"), false);
     assert.equal(getCueById("sector_zero"), null);
     assert.equal(getCueById("sector_13"), null);
+    assert.equal(CUE_BY_ID.has("prop_bring"), false);
+    assert.equal(getCueById("prop_bring"), null);
+    assert.equal(getCueById("team_present")?.subtitle, "Hooked on Swing / In the Mood");
+    assert.equal(getCueById("sector_superblitz")?.subtitle, "Glenn Miller — In the Mood");
+    assert.equal(getCueById("music_pause")?.subtitle, "KPM — Set the Night Alight");
+    assert.equal(getCueById("music_pause")?.holdVideoOnEnd, true);
 
     const grouped = getCuesByCategory();
     assert.equal(grouped.length, 5);
     assert.deepEqual(
       grouped.map((g) => g.cues.length),
-      [3, 6, 7, 3, 4],
+      [3, 5, 7, 3, 4],
     );
     assert.equal(
       grouped.reduce((sum, g) => sum + g.cues.length, 0),
-      23,
+      22,
     );
   });
 });
@@ -577,7 +583,7 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
       assert.deepEqual(catalog.counts, {
         audioFound: 0,
         videoFound: 0,
-        totalCues: 23,
+        totalCues: 22,
         hasIdleVideo: false,
       });
     } finally {
@@ -603,7 +609,7 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
     assert.deepEqual(data.counts, {
       audioFound: 5,
       videoFound: 1,
-      totalCues: 23,
+      totalCues: 22,
       hasIdleVideo: true,
     });
 
@@ -825,7 +831,7 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
     }
   });
 
-  it("wires repository media/manifest.json with idleVideo, all 23 cue videos, and 17 mapped audio tracks", async () => {
+  it("wires repository media/manifest.json with idleVideo, all 22 cue videos, and all 22 mapped audio tracks", async () => {
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const repoMediaDir = path.join(repoRoot, "media");
     const manifestRaw = await fsp.readFile(path.join(repoMediaDir, "manifest.json"), "utf8");
@@ -834,6 +840,7 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
     assert.equal(manifest.idleVideo, "idle.mp4");
     assert.equal(typeof manifest.cues, "object");
     assert.notEqual(manifest.cues, null);
+    assert.equal(Object.hasOwn(manifest.cues, "prop_bring"), false);
 
     const manifestEntries = Object.entries(manifest.cues);
     assert.equal(manifestEntries.length, CUES.length);
@@ -847,31 +854,19 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
       assert.equal(CUE_BY_ID.has(cueId), true, `Unknown cue ID in manifest.json: ${cueId}`);
     }
 
-    const expectedAudioCueIds = new Set([
-      "zarathustra",
-      "volchok",
-      "gong",
-      "minute_60",
-      "blitz_20",
-      "black_box",
-      "tea_pause",
-      "correct_1",
-      "correct_2",
-      "correct_3",
-      "correct_4",
-      "wrong_1",
-      "wrong_2",
-      "wrong_3",
-      "win_znatoki",
-      "win_viewers",
-      "crystal_owl",
-    ]);
-    const audioMappedEntries = manifestEntries.filter(([, entry]) => typeof entry.audio === "string" && entry.audio.length > 0);
-    assert.equal(audioMappedEntries.length, 17);
+    const audioMappedEntries = manifestEntries.filter(
+      ([, entry]) => typeof entry.audio === "string" && entry.audio.length > 0,
+    );
+    assert.equal(audioMappedEntries.length, 22);
     assert.deepEqual(
       new Set(audioMappedEntries.map(([cueId]) => cueId)),
-      expectedAudioCueIds,
+      new Set(CUES.map((c) => c.id)),
     );
+    assert.equal(manifest.cues.intro_queen.audio, "intro_modern_2013_logo.mp3");
+    assert.equal(manifest.cues.team_present.audio, "team_present_hooked_on_swing_in_the_mood.mp3");
+    assert.equal(manifest.cues.sector_superblitz.audio, "glenn_miller_in_the_mood.mp3");
+    assert.equal(manifest.cues.music_pause.audio, "set_the_night_alight_kpm.mp3");
+    assert.equal(manifest.cues.credits_macabre.audio, "chgk2_end.mp3");
 
     const repoApp = createChgkServer({
       rootDir: repoRoot,
@@ -881,7 +876,10 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
     });
     try {
       const catalog = await repoApp.scanMediaCatalog();
-      assert.equal(catalog.counts.totalCues, 23);
+      assert.equal(catalog.counts.totalCues, 22);
+      assert.equal(catalog.counts.audioFound, 22);
+      assert.equal(catalog.counts.videoFound, 22);
+      assert.equal(catalog.counts.hasIdleVideo, true);
 
       let audioFiles = new Set();
       try {
@@ -903,21 +901,19 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
       }
 
       for (const [cueId, entry] of manifestEntries) {
-        if (typeof entry.audio === "string" && audioFiles.has(entry.audio)) {
-          assert.equal(catalog.cues[cueId].audioFile, entry.audio);
-          assert.equal(catalog.cues[cueId].audioUrl, `/media/audio/${encodeURIComponent(entry.audio)}`);
-        }
-        if (typeof entry.video === "string" && videoFiles.has(entry.video)) {
-          assert.equal(catalog.cues[cueId].videoFile, entry.video);
-          assert.equal(catalog.cues[cueId].videoUrl, `/media/video/${encodeURIComponent(entry.video)}`);
-        }
+        assert.equal(audioFiles.has(entry.audio), true, `Missing audio file on disk: ${entry.audio}`);
+        assert.equal(videoFiles.has(entry.video), true, `Missing video file on disk: ${entry.video}`);
+        assert.equal(catalog.cues[cueId].audioFile, entry.audio);
+        assert.equal(catalog.cues[cueId].audioUrl, `/media/audio/${encodeURIComponent(entry.audio)}`);
+        assert.equal(catalog.cues[cueId].videoFile, entry.video);
+        assert.equal(catalog.cues[cueId].videoUrl, `/media/video/${encodeURIComponent(entry.video)}`);
       }
     } finally {
       await repoApp.close();
     }
   });
 
-  it("resolves all 24 manifest-bound ceiling videos via /api/media and streams MP4 with HTTP 206 Range", async () => {
+  it("resolves all 23 manifest-bound ceiling videos via /api/media and streams MP4 with HTTP 206 Range", async () => {
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "chgk-video-suite-"));
     const tmpMediaDir = path.join(tmpDir, "media");
@@ -952,8 +948,8 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
       assert.equal(data.idleVideoUrl, "/media/video/idle.mp4");
       assert.equal(data.idleVideoFile, "idle.mp4");
       assert.equal(data.counts.hasIdleVideo, true);
-      assert.equal(data.counts.videoFound, 23);
-      assert.equal(data.counts.totalCues, 23);
+      assert.equal(data.counts.videoFound, 22);
+      assert.equal(data.counts.totalCues, 22);
 
       for (const cue of CUES) {
         assert.equal(data.cues[cue.id].videoUrl, `/media/video/${cue.id}.mp4`);
@@ -985,7 +981,7 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
 });
 
 describe("Ceiling Video Generator v2 (scripts/generate_ceiling_videos.py)", () => {
-  it("exports 24 VIDEO_SPECS matching idle + CUES with high-contrast interior and exact #000000 borders", () => {
+  it("exports 23 VIDEO_SPECS matching idle + CUES with high-contrast interior and exact #000000 borders", () => {
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const scriptPath = path.join(repoRoot, "scripts", "generate_ceiling_videos.py");
 
@@ -1051,7 +1047,7 @@ describe("Ceiling Video Generator v2 (scripts/generate_ceiling_videos.py)", () =
     const report = JSON.parse(stdout);
 
     const expectedIds = ["idle", ...CUES.map((c) => c.id)];
-    assert.equal(report.count, 24);
+    assert.equal(report.count, 23);
     assert.equal(report.ids.length, expectedIds.length);
     assert.deepEqual(new Set(report.ids), new Set(expectedIds));
 

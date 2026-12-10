@@ -612,42 +612,6 @@ export const SYNTH_PRESETS = Object.freeze({
     return { nodes, stopAtSec: total };
   },
 
-  prop_bring(ctx, destination, cue, startTime) {
-    const nodes = [];
-    const total = cue.durationSec;
-    const march = [392.0, 523.25, 587.33, 659.25, 587.33, 523.25, 493.88, 523.25];
-    buildPatternLoop(ctx, destination, nodes, startTime, total, 0.5, (i, t, dur) => {
-      scheduleNoiseHit(ctx, destination, nodes, {
-        start: t,
-        duration: 0.06,
-        filterType: "bandpass",
-        freq: 2200,
-        q: 1.5,
-        peak: i % 2 === 0 ? 0.09 : 0.05,
-      });
-      scheduleTone(ctx, destination, nodes, {
-        freq: march[i % march.length],
-        type: "sawtooth",
-        start: t,
-        duration: Math.min(0.42, dur),
-        peak: 0.15,
-        attack: 0.015,
-        release: 0.08,
-        filterFreq: 1700,
-      });
-      if (i % 4 === 0) {
-        scheduleTone(ctx, destination, nodes, {
-          freq: 130.81,
-          type: "triangle",
-          start: t,
-          duration: Math.min(0.8, total - i * 0.5 - 0.05),
-          peak: 0.16,
-        });
-      }
-    });
-    return { nodes, stopAtSec: total };
-  },
-
   correct_1(ctx, destination, cue, startTime) {
     const nodes = [];
     const total = cue.durationSec;
