@@ -5,6 +5,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
 
 import {
   CATEGORIES,
@@ -875,6 +876,95 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
     } finally {
       await suiteApp.close();
       await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Ceiling Video Generator v2 (scripts/generate_ceiling_videos.py)", () => {
+  it("exports 24 VIDEO_SPECS matching idle + CUES with high-contrast interior and exact #000000 borders", () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const scriptPath = path.join(repoRoot, "scripts", "generate_ceiling_videos.py");
+
+    const pyScript = [
+      "import importlib.util, json, sys",
+      "spec = importlib.util.spec_from_file_location('ceiling_gen_v2', sys.argv[1])",
+      "mod = importlib.util.module_from_spec(spec)",
+      "spec.loader.exec_module(mod)",
+      "grid = mod.GridGeometry(160, 90)",
+      "results = []",
+      "ids = []",
+      "for idx, (clip_id, duration_s, shader_fn) in enumerate(mod.VIDEO_SPECS):",
+      "    ids.append(clip_id)",
+      "    samples = [",
+      "        (0.35, 18.0),",
+      "        (0.08, 0.08 * duration_s),",
+      "        (0.18, 0.18 * duration_s),",
+      "        (0.35, 0.35 * duration_s),",
+      "    ]",
+      "    max_peak = 0",
+      "    peak_at_35_18 = 0",
+      "    max_top = 0",
+      "    max_bottom = 0",
+      "    max_left = 0",
+      "    max_right = 0",
+      "    shape = None",
+      "    dtype = None",
+      "    for k, (tau, t_sec) in enumerate(samples):",
+      "        u8 = grid.to_rgb24(shader_fn(grid, tau, t_sec), idx + k)",
+      "        shape = list(u8.shape)",
+      "        dtype = str(u8.dtype)",
+      "        top = int(u8[0, :, :].max())",
+      "        bottom = int(u8[-1, :, :].max())",
+      "        left = int(u8[:, 0, :].max())",
+      "        right = int(u8[:, -1, :].max())",
+      "        peak = int(u8.max())",
+      "        if k == 0:",
+      "            peak_at_35_18 = peak",
+      "        if peak > max_peak: max_peak = peak",
+      "        if top > max_top: max_top = top",
+      "        if bottom > max_bottom: max_bottom = bottom",
+      "        if left > max_left: max_left = left",
+      "        if right > max_right: max_right = right",
+      "    results.append({",
+      "        'id': clip_id,",
+      "        'duration': float(duration_s),",
+      "        'shape': shape,",
+      "        'dtype': dtype,",
+      "        'peakAt35_18': peak_at_35_18,",
+      "        'maxPeak': max_peak,",
+      "        'maxTop': max_top,",
+      "        'maxBottom': max_bottom,",
+      "        'maxLeft': max_left,",
+      "        'maxRight': max_right,",
+      "    })",
+      "print(json.dumps({'count': len(mod.VIDEO_SPECS), 'ids': ids, 'results': results}))",
+    ].join("\n");
+
+    const stdout = execFileSync("python3", ["-c", pyScript, scriptPath], {
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    const report = JSON.parse(stdout);
+
+    const expectedIds = ["idle", ...CUES.map((c) => c.id)];
+    assert.equal(report.count, 24);
+    assert.equal(report.ids.length, expectedIds.length);
+    assert.deepEqual(new Set(report.ids), new Set(expectedIds));
+
+    for (const r of report.results) {
+      assert.deepEqual(r.shape, [90, 160, 3]);
+      assert.equal(r.dtype, "uint8");
+      assert.equal(r.maxTop, 0, `${r.id}: top border must be #000000`);
+      assert.equal(r.maxBottom, 0, `${r.id}: bottom border must be #000000`);
+      assert.equal(r.maxLeft, 0, `${r.id}: left border must be #000000`);
+      assert.equal(r.maxRight, 0, `${r.id}: right border must be #000000`);
+      assert.ok(r.maxPeak >= 160, `${r.id}: expected high-contrast peak >= 160, got ${r.maxPeak}`);
+      if (r.id !== "gong" && r.id !== "wrong_1") {
+        assert.ok(
+          r.peakAt35_18 >= 160,
+          `${r.id}: expected high-contrast peakAt35_18 >= 160, got ${r.peakAt35_18}`,
+        );
+      }
     }
   });
 });
