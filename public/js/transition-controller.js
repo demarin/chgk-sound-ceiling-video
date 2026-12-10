@@ -24,6 +24,7 @@ function clampFadeMs(num) {
 export class TransitionController {
   #activeCueId = null;
   #fadingOutCueIds = new Set();
+  #audioEnded = false;
   #fadeDurationMs;
   #startedAtMs = null;
   #transitionSeq = 0;
@@ -37,6 +38,10 @@ export class TransitionController {
     const parsedFade = parseFiniteNumber(fadeDurationMs);
     this.#fadeDurationMs = parsedFade === null ? DEFAULT_FADE_DURATION_MS : clampFadeMs(parsedFade);
     this.#nowFn = nowFn;
+  }
+
+  isAudioEnded() {
+    return this.#audioEnded;
   }
 
   getSnapshot() {
@@ -77,6 +82,7 @@ export class TransitionController {
 
     // Case A: Idle -> start new cue and switch ceiling from idle to cue visual
     if (this.#activeCueId === null) {
+      this.#audioEnded = false;
       this.#fadingOutCueIds.delete(cueId);
       this.#activeCueId = cueId;
       this.#startedAtMs = this.#nowFn();
@@ -94,13 +100,17 @@ export class TransitionController {
 
     // Case B: Second click on active cue -> smooth fade out & ceiling back to idle loop
     if (this.#activeCueId === cueId) {
-      this.#fadingOutCueIds.add(cueId);
+      const prevAudioEnded = this.#audioEnded;
+      this.#audioEnded = false;
+      if (!prevAudioEnded) {
+        this.#fadingOutCueIds.add(cueId);
+      }
       this.#activeCueId = null;
       this.#startedAtMs = null;
       const command = {
         type: "FADE_OUT_TO_IDLE",
         cueId: null,
-        fadeOutCueId: cueId,
+        fadeOutCueId: prevAudioEnded ? null : cueId,
         ceilingVideoId: IDLE_CEILING_VIDEO.id,
         fadeDurationMs: this.#fadeDurationMs,
         transitionSeq: this.#transitionSeq,
@@ -111,14 +121,18 @@ export class TransitionController {
 
     // Case C: Different cue clicked while active -> simultaneous audio & video crossfade
     const prevCueId = this.#activeCueId;
+    const prevAudioEnded = this.#audioEnded;
+    this.#audioEnded = false;
     this.#fadingOutCueIds.delete(cueId);
-    this.#fadingOutCueIds.add(prevCueId);
+    if (!prevAudioEnded) {
+      this.#fadingOutCueIds.add(prevCueId);
+    }
     this.#activeCueId = cueId;
     this.#startedAtMs = this.#nowFn();
     const command = {
       type: "CROSSFADE",
       cueId,
-      fadeOutCueId: prevCueId,
+      fadeOutCueId: prevAudioEnded ? null : prevCueId,
       ceilingVideoId: cueId,
       fadeDurationMs: this.#fadeDurationMs,
       transitionSeq: this.#transitionSeq,
@@ -145,6 +159,29 @@ export class TransitionController {
 
   notifyTrackEnded(cueId) {
     if (this.#activeCueId === cueId) {
+      const cue = CUE_BY_ID.get(cueId);
+      if (cue?.holdVideoOnEnd === true) {
+        this.#fadingOutCueIds.delete(cueId);
+        const wasEnded = this.#audioEnded;
+        if (!wasEnded) {
+          this.#transitionSeq += 1;
+          this.#audioEnded = true;
+        }
+        const command = {
+          type: "AUDIO_ENDED_HOLD_VIDEO",
+          cueId,
+          endedCueId: cueId,
+          ceilingVideoId: cueId,
+          fadeDurationMs: this.#fadeDurationMs,
+          transitionSeq: this.#transitionSeq,
+        };
+        if (!wasEnded) {
+          this.#emit(command);
+        }
+        return command;
+      }
+
+      this.#audioEnded = false;
       this.#transitionSeq += 1;
       this.#activeCueId = null;
       this.#startedAtMs = null;
@@ -178,14 +215,18 @@ export class TransitionController {
   stopAll() {
     if (this.#activeCueId !== null) {
       const prev = this.#activeCueId;
-      this.#fadingOutCueIds.add(prev);
+      const prevAudioEnded = this.#audioEnded;
+      this.#audioEnded = false;
+      if (!prevAudioEnded) {
+        this.#fadingOutCueIds.add(prev);
+      }
       this.#activeCueId = null;
       this.#startedAtMs = null;
       this.#transitionSeq += 1;
       const command = {
         type: "PANIC_FADE_ALL",
         cueId: null,
-        fadeOutCueId: prev,
+        fadeOutCueId: prevAudioEnded ? null : prev,
         fadingOutCueIds: [...this.#fadingOutCueIds],
         ceilingVideoId: IDLE_CEILING_VIDEO.id,
         fadeDurationMs: this.#fadeDurationMs,

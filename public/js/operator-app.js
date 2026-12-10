@@ -82,6 +82,11 @@ export class ScreenTargetController {
     return Boolean(this.#kioskActive || this.getWindow());
   }
 
+  syncKioskState(kioskState) {
+    this.#kioskActive = Boolean(kioskState?.active);
+    this.#notifyChange();
+  }
+
   async detectDisplays({ requestBrowserPermission = false } = {}) {
     let nativeDisplays = [];
     this.#screenDetailedById.clear();
@@ -198,9 +203,29 @@ export class ScreenTargetController {
   }
 
   async openProjector({ displayId } = {}) {
-    if (displayId !== undefined) {
+    const desiredId = displayId !== undefined ? displayId : this.#selectedDisplayId;
+    const prevDisplays = this.#displays;
+
+    if (this.#nativeKioskSupported || this.#displays.length === 0) {
+      await this.detectDisplays({ requestBrowserPermission: false });
+      if (desiredId && this.#displays.some((d) => d.id === desiredId)) {
+        this.#selectedDisplayId = desiredId;
+        this.#notifyChange();
+      } else if (
+        desiredId &&
+        !desiredId.startsWith("browser-screen-") &&
+        prevDisplays.some((d) => d.id === desiredId && !d.isPrimary)
+      ) {
+        return {
+          ok: false,
+          error: "DISPLAY_NOT_FOUND",
+          message: `Экран «${desiredId}» отключён или не найден.`,
+        };
+      }
+    } else if (displayId !== undefined) {
       this.setSelectedDisplay(displayId);
     }
+
     const target = this.getSelectedDisplay();
 
     if (this.#nativeKioskSupported && typeof globalThis.fetch === "function") {
@@ -215,11 +240,22 @@ export class ScreenTargetController {
         });
         if (res.ok) {
           const data = await res.json();
+          if (data?.ok === false && data.error === "DISPLAY_NOT_FOUND") {
+            this.#notifyChange();
+            return {
+              ok: false,
+              error: data.error,
+              message: data.message,
+            };
+          }
           if (data?.ok && data.mode === "native-kiosk") {
             this.#kioskActive = true;
             this.#notifyChange();
             return {
+              ok: true,
               mode: "native-kiosk",
+              fullscreen: data.fullscreen !== false,
+              warning: data.warning ?? null,
               kioskState: data.kioskState,
               windowRef: null,
               reused: false,
@@ -595,6 +631,22 @@ function initOperatorApp() {
     });
   }
 
+  function postOperatorLog(event, data = {}, level = "info") {
+    if (typeof globalThis.fetch !== "function") {
+      return;
+    }
+    try {
+      void fetch("/api/logs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ level, source: "operator", event, data }),
+        keepalive: true,
+      }).catch(() => {});
+    } catch {
+      // Non-blocking diagnostic telemetry
+    }
+  }
+
   function buildSyncPayload(cmd, snapshot) {
     const transitionPayload = cmd
       ? { ...cmd, sessionId, startedAtMs: snapshot.startedAtMs }
@@ -604,6 +656,7 @@ function initOperatorApp() {
       activeCueId: snapshot.activeCueId,
       fadingOutCueIds: [...snapshot.fadingOutCueIds],
       ceilingVideoId: snapshot.ceilingVideoId,
+      audioEnded: controller.isAudioEnded(),
       transition: transitionPayload,
       transitionSeq: snapshot.transitionSeq,
       fadeDurationMs: snapshot.fadeDurationMs,
@@ -777,8 +830,13 @@ function initOperatorApp() {
         if (msg.network) {
           applyNetworkInfo(msg.network);
         }
+        if (msg.kioskState) {
+          screenTarget.syncKioskState(msg.kioskState);
+        }
       } else if (msg.type === "OBS_TELEMETRY") {
         updateObsStatusBadge(msg.obsTelemetry);
+      } else if (msg.type === "PROJECTOR_STATE") {
+        screenTarget.syncKioskState(msg.kioskState);
       }
     });
 
@@ -866,20 +924,29 @@ function initOperatorApp() {
 
   function updateCardStates(snapshot) {
     const fadingSet = new Set(snapshot.fadingOutCueIds);
+    const audioEnded = controller.isAudioEnded();
 
     for (const [cueId, card] of cardByCueId.entries()) {
       if (snapshot.activeCueId === cueId) {
         card.el.dataset.state = "active";
+        card.el.dataset.videoHold = audioEnded ? "true" : "false";
         card.el.setAttribute("aria-pressed", "true");
-        card.hintEl.textContent = "Повторный клик → плавный Fade Out";
+        if (audioEnded) {
+          card.hintEl.textContent = "Видео паузы (цикл) · Клик → вернуть фон";
+          card.progressFill.style.width = "100%";
+        } else {
+          card.hintEl.textContent = "Повторный клик → плавный Fade Out";
+        }
       } else if (fadingSet.has(cueId)) {
         card.el.dataset.state = "fading";
+        delete card.el.dataset.videoHold;
         card.el.setAttribute("aria-pressed", "false");
         card.el.classList.remove("is-warn", "is-end");
         card.hintEl.textContent = "Fade Out...";
         card.progressFill.style.width = "0%";
       } else {
         card.el.dataset.state = "idle";
+        delete card.el.dataset.videoHold;
         card.el.setAttribute("aria-pressed", "false");
         card.el.classList.remove("is-warn", "is-end");
         card.hintEl.textContent = "";
@@ -894,11 +961,20 @@ function initOperatorApp() {
         : "Ожидание · Потолок: Фоновый цикл";
     }
     if (nowPlayingSubtitle) {
-      nowPlayingSubtitle.textContent = activeCue
-        ? `${activeCue.subtitle} · Повторный клик — плавный Fade Out`
-        : "Нажмите любую кнопку сигнала или горячую клавишу";
+      if (activeCue && audioEnded) {
+        nowPlayingSubtitle.textContent = `${activeCue.subtitle} · Аудио завершено, видео паузы идёт по кругу`;
+      } else if (activeCue) {
+        nowPlayingSubtitle.textContent = `${activeCue.subtitle} · Повторный клик — плавный Fade Out`;
+      } else {
+        nowPlayingSubtitle.textContent = "Нажмите любую кнопку сигнала или горячую клавишу";
+      }
     }
-    if (!activeCue) {
+    if (activeCue && audioEnded) {
+      if (nowPlayingProgressFill) {
+        nowPlayingProgressFill.style.width = "100%";
+      }
+      nowPlayingProgressBar?.setAttribute("aria-valuenow", "100");
+    } else if (!activeCue) {
       if (nowPlayingTimer) {
         nowPlayingTimer.textContent = "00:00.0 / 00:00.0";
         nowPlayingTimer.classList.remove("is-warn", "is-end");
@@ -1075,19 +1151,54 @@ function initOperatorApp() {
   });
 
   btnDetectDisplays?.addEventListener("click", () => {
-    void screenTarget.detectDisplays({ requestBrowserPermission: true });
+    void screenTarget.detectDisplays({ requestBrowserPermission: true }).then((info) => {
+      postOperatorLog("operator.displays_detected", {
+        trigger: "manual",
+        nativeKioskSupported: info.nativeKioskSupported,
+        count: info.displays.length,
+        selectedDisplayId: info.selectedDisplay?.id ?? null,
+        displays: info.displays.map((d) => ({
+          id: d.id,
+          isPrimary: d.isPrimary,
+          isMirrored: Boolean(d.isMirrored),
+          bounds: d.bounds,
+        })),
+      });
+    });
   });
 
   btnOpenProjector?.addEventListener("click", () => {
     void unlockAudio();
-    void screenTarget.openProjector().then(() => {
+    void screenTarget.openProjector().then((result) => {
       renderDisplaySelectorState();
+      if (result?.ok === false && result.message) {
+        if (nowPlayingSubtitle) {
+          nowPlayingSubtitle.textContent = result.message;
+        }
+      } else if (result?.warning) {
+        if (nowPlayingSubtitle) {
+          nowPlayingSubtitle.textContent = result.warning;
+        }
+      }
+      postOperatorLog(
+        "operator.projector_open",
+        {
+          ok: result?.ok !== false,
+          mode: result?.mode ?? result?.placement ?? null,
+          fullscreen: result?.fullscreen ?? null,
+          error: result?.error ?? null,
+          warning: result?.warning ?? null,
+          selectedDisplayId: screenTarget.getSelectedDisplay()?.id ?? null,
+        },
+        result?.ok === false ? "warn" : "info",
+      );
     });
   });
 
   btnCloseProjector?.addEventListener("click", () => {
     void screenTarget.closeProjector().then(() => {
       renderDisplaySelectorState();
+      postOperatorLog("operator.projector_close", { trigger: "console-button" });
     });
   });
 
@@ -1128,7 +1239,7 @@ function initOperatorApp() {
   };
   document.addEventListener("pointerdown", onFirstGesture, { once: true, passive: true });
 
-  // Respond immediately when projector window opens
+  // Respond immediately when projector window opens or closes
   if (channel) {
     channel.addEventListener("message", (event) => {
       if (event.data?.type === "PROJECTOR_READY") {
@@ -1136,9 +1247,40 @@ function initOperatorApp() {
           type: "SYNC_STATE",
           state: buildSyncPayload(lastCommand, controller.getSnapshot()),
         });
+      } else if (event.data?.type === "PROJECTOR_CLOSED") {
+        screenTarget.syncKioskState({ active: false });
+        postOperatorLog("operator.projector_closed_signal", {
+          reason: event.data.reason ?? "unknown",
+        });
       }
     });
   }
+
+  window.addEventListener("error", (event) => {
+    postOperatorLog(
+      "operator.error",
+      {
+        message: event.message ?? "Unknown error",
+        filename: event.filename ?? null,
+        lineno: event.lineno ?? null,
+        colno: event.colno ?? null,
+      },
+      "error",
+    );
+  });
+
+  window.addEventListener("unhandledrejection", (event) => {
+    postOperatorLog(
+      "operator.unhandledrejection",
+      {
+        reason:
+          event.reason instanceof Error
+            ? event.reason.message
+            : String(event.reason ?? "Unknown rejection"),
+      },
+      "error",
+    );
+  });
 
   // Telemetry & progress RAF loop
   let telemetryRafId = null;
@@ -1202,7 +1344,30 @@ function initOperatorApp() {
   renderDisplaySelectorState();
   connectOperatorWebSocket();
   void refreshNetworkInfo();
-  void screenTarget.detectDisplays({ requestBrowserPermission: false });
+  postOperatorLog("operator.boot", {
+    screenWidth: globalThis.screen?.width ?? null,
+    screenHeight: globalThis.screen?.height ?? null,
+    availWidth: globalThis.screen?.availWidth ?? null,
+    availHeight: globalThis.screen?.availHeight ?? null,
+    devicePixelRatio: globalThis.devicePixelRatio ?? 1,
+    innerWidth: globalThis.innerWidth ?? null,
+    innerHeight: globalThis.innerHeight ?? null,
+    userAgent: globalThis.navigator?.userAgent ?? "",
+  });
+  void screenTarget.detectDisplays({ requestBrowserPermission: false }).then((info) => {
+    postOperatorLog("operator.displays_detected", {
+      trigger: "boot",
+      nativeKioskSupported: info.nativeKioskSupported,
+      count: info.displays.length,
+      selectedDisplayId: info.selectedDisplay?.id ?? null,
+      displays: info.displays.map((d) => ({
+        id: d.id,
+        isPrimary: d.isPrimary,
+        isMirrored: Boolean(d.isMirrored),
+        bounds: d.bounds,
+      })),
+    });
+  });
   void refreshMediaCatalog({ broadcast: false }).then(() => {
     publishSyncState(lastCommand, controller.getSnapshot());
   });

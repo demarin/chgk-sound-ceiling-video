@@ -370,6 +370,37 @@ function detectWindowsDisplaysDefault() {
 const XRANDR_CONNECTED_RE =
   /^(\S+)\s+connected\s+(?:(primary)\s+)?(\d+)x(\d+)([+-]\d+)([+-]\d+)\b/;
 
+export function annotateMirroredDisplays(displays) {
+  if (!Array.isArray(displays) || displays.length === 0) {
+    return [];
+  }
+  const primary =
+    displays.find((d) => d.isPrimary) ?? (displays.length > 1 ? displays[0] : null);
+
+  return displays.map((d) => {
+    const isMirrored = Boolean(
+      primary &&
+        d !== primary &&
+        !d.isPrimary &&
+        d.bounds?.x === primary.bounds?.x &&
+        d.bounds?.y === primary.bounds?.y,
+    );
+    let label = typeof d.label === "string" ? d.label : "";
+    if (isMirrored) {
+      if (label.includes(", Внешний)")) {
+        label = label.replace(", Внешний)", ", Зеркало основного!)");
+      } else {
+        label = `${label} [Зеркало основного]`.trim();
+      }
+    }
+    return {
+      ...d,
+      label,
+      isMirrored,
+    };
+  });
+}
+
 export function parseLinuxXrandrDisplays(xrandrStdout) {
   if (typeof xrandrStdout !== "string" || xrandrStdout.length === 0) {
     return [];
@@ -397,7 +428,7 @@ export function parseLinuxXrandrDisplays(xrandrStdout) {
       source: "linux-xrandr",
     });
   }
-  return displays;
+  return annotateMirroredDisplays(displays);
 }
 
 function findLinuxBrowserExecutable() {
@@ -489,10 +520,13 @@ function normalizeDisplay(raw, index) {
 
   const source = typeof item.source === "string" && item.source.length > 0 ? item.source : "native";
 
+  const isMirrored = Boolean(item.isMirrored ?? false);
+
   return {
     id,
     label,
     isPrimary,
+    isMirrored,
     bounds: {
       x: Math.round(x),
       y: Math.round(y),
@@ -503,30 +537,99 @@ function normalizeDisplay(raw, index) {
   };
 }
 
-export function buildKioskArgs({ url, bounds, profileDir }) {
+export function buildKioskArgs({
+  url,
+  bounds,
+  profileDir,
+  fullscreen = true,
+  platform = "win32",
+  env = {},
+}) {
   const x = Math.round(parseFiniteNumber(bounds?.x) ?? 0);
   const y = Math.round(parseFiniteNumber(bounds?.y) ?? 0);
   const width = Math.round(parseFiniteNumber(bounds?.width) ?? 1920);
   const height = Math.round(parseFiniteNumber(bounds?.height) ?? 1080);
 
-  return [
+  const args = [
     `--user-data-dir=${profileDir}`,
     `--app=${url}`,
     `--window-position=${x},${y}`,
     `--window-size=${width},${height}`,
-    "--kiosk",
+  ];
+
+  if (fullscreen !== false) {
+    args.push("--start-fullscreen");
+  }
+
+  if (platform === "linux" && typeof env?.DISPLAY === "string" && env.DISPLAY.trim().length > 0) {
+    args.push("--ozone-platform=x11", "--class=chgk-projector");
+  }
+
+  args.push(
     "--autoplay-policy=no-user-gesture-required",
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-infobars",
     "--disable-session-crashed-bubble",
-  ];
+  );
+
+  return args;
+}
+
+const MAX_LOG_ENTRIES = 1500;
+const MAX_LOG_BODY_BYTES = 65536;
+const MAX_LOG_POST_ENTRIES = 50;
+const MAX_LOG_STRING_LEN = 512;
+const MAX_LOG_DATA_JSON_LEN = 4096;
+
+function sanitizeLogValue(value, depth = 0) {
+  if (value === null || value === undefined) {
+    return value ?? null;
+  }
+  if (typeof value === "string") {
+    return value.length > MAX_LOG_STRING_LEN ? `${value.slice(0, MAX_LOG_STRING_LEN)}…` : value;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return value;
+  }
+  if (depth >= 3) {
+    return String(value).slice(0, MAX_LOG_STRING_LEN);
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, 24).map((item) => sanitizeLogValue(item, depth + 1));
+  }
+  if (typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value).slice(0, 32)) {
+      out[String(k).slice(0, 64)] = sanitizeLogValue(v, depth + 1);
+    }
+    return out;
+  }
+  return String(value).slice(0, MAX_LOG_STRING_LEN);
+}
+
+function sanitizeLogData(data) {
+  const sanitized = isPlainObject(data) ? sanitizeLogValue(data, 0) : {};
+  try {
+    const encoded = JSON.stringify(sanitized);
+    if (encoded.length <= MAX_LOG_DATA_JSON_LEN) {
+      return sanitized;
+    }
+    return {
+      truncated: true,
+      preview: encoded.slice(0, MAX_LOG_DATA_JSON_LEN),
+    };
+  } catch {
+    return { truncated: true };
+  }
 }
 
 export function createChgkServer({
   rootDir = path.dirname(fileURLToPath(import.meta.url)),
   publicDir,
   mediaDir,
+  logDir,
+  enableFileLogging = true,
   keepAliveMs = 15000,
   displayDetector,
   kioskLauncher,
@@ -537,6 +640,71 @@ export function createChgkServer({
   const resolvedMediaDir = path.resolve(mediaDir ?? path.join(resolvedRootDir, "media"));
   const resolvedAudioDir = path.join(resolvedMediaDir, "audio");
   const resolvedVideoDir = path.join(resolvedMediaDir, "video");
+  const resolvedLogDir = path.resolve(logDir ?? path.join(resolvedRootDir, "logs"));
+  const logFilePath = path.join(resolvedLogDir, "chgk.log");
+
+  const logEntries = [];
+  let logDirCreated = false;
+  let logWriteChain = Promise.resolve();
+
+  function formatLogLine(entry) {
+    return `${entry.ts} [${entry.level}] [${entry.source}] ${entry.event} ${JSON.stringify(entry.data)}\n`;
+  }
+
+  function recordLog(level, source, event, data = {}) {
+    const ts = new Date().toISOString();
+    const safeLevel =
+      level === "warn" || level === "error" || level === "debug" ? level : "info";
+    const safeSource =
+      typeof source === "string" && source.trim().length > 0
+        ? source.trim().slice(0, 64)
+        : "server";
+    const safeEvent =
+      typeof event === "string" && event.trim().length > 0
+        ? event.trim().slice(0, 128)
+        : "event";
+    const safeData = sanitizeLogData(data);
+
+    const entry = {
+      ts,
+      level: safeLevel,
+      source: safeSource,
+      event: safeEvent,
+      data: safeData,
+    };
+
+    logEntries.push(entry);
+    if (logEntries.length > MAX_LOG_ENTRIES) {
+      logEntries.splice(0, logEntries.length - MAX_LOG_ENTRIES);
+    }
+
+    if (enableFileLogging) {
+      const line = formatLogLine(entry);
+      logWriteChain = logWriteChain
+        .then(async () => {
+          if (!logDirCreated) {
+            await fsp.mkdir(resolvedLogDir, { recursive: true });
+            logDirCreated = true;
+          }
+          await fsp.appendFile(logFilePath, line, "utf8");
+        })
+        .catch(() => {
+          // Swallow file logging errors so show control is never blocked
+        });
+    }
+
+    return entry;
+  }
+
+  recordLog("info", "server", "server.init", {
+    platform: process.platform,
+    arch: process.arch,
+    release: os.release(),
+    nodeVersion: process.version,
+    DISPLAY: process.env.DISPLAY ?? null,
+    WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY ?? null,
+    XDG_SESSION_TYPE: process.env.XDG_SESSION_TYPE ?? null,
+  });
 
   const sseClients = new Set();
   const wsClients = new Set();
@@ -544,11 +712,13 @@ export function createChgkServer({
   let wsSeq = 0;
 
   let activeKioskProc = null;
+  let activeKioskProfileDir = null;
   let kioskState = {
     active: false,
     pid: null,
     displayId: null,
     bounds: null,
+    fullscreen: false,
     url: null,
     args: [],
     startedAtMs: null,
@@ -558,6 +728,7 @@ export function createChgkServer({
     activeCueId: null,
     fadingOutCueIds: [],
     ceilingVideoId: IDLE_CEILING_VIDEO.id,
+    audioEnded: false,
     transition: null,
     transitionSeq: 0,
     fadeDurationMs: 700,
@@ -688,6 +859,13 @@ export function createChgkServer({
     return obsTelemetry;
   }
 
+  function broadcastProjectorState() {
+    const state = getKioskState();
+    broadcastWs({ type: "PROJECTOR_STATE", kioskState: state });
+    broadcastSse("projector", state);
+    return state;
+  }
+
   function applySyncUpdate(parsed) {
     if (!isPlainObject(parsed)) {
       return null;
@@ -748,6 +926,28 @@ export function createChgkServer({
       syncState.serverStartedAtMs === null
     ) {
       syncState.serverStartedAtMs = nowMs;
+    }
+
+    if (
+      syncState.activeCueId === null ||
+      transitionType === "START" ||
+      transitionType === "CROSSFADE"
+    ) {
+      syncState.audioEnded = false;
+    } else if (parsed.audioEnded === true || transitionType === "AUDIO_ENDED_HOLD_VIDEO") {
+      syncState.audioEnded = true;
+    } else if (typeof parsed.audioEnded === "boolean") {
+      syncState.audioEnded = parsed.audioEnded;
+    }
+
+    if (syncState.transitionSeq !== prevSeq) {
+      recordLog("info", "server", "sync.transition", {
+        transitionSeq: syncState.transitionSeq,
+        type: transitionType,
+        activeCueId: syncState.activeCueId,
+        ceilingVideoId: syncState.ceilingVideoId,
+        audioEnded: syncState.audioEnded,
+      });
     }
 
     const snapshot = getSyncState();
@@ -881,24 +1081,28 @@ export function createChgkServer({
     const hasCustomLauncher = typeof kioskLauncher === "function";
     const nativeBrowserFound = allowNativeDetection ? Boolean(findNativeBrowserExecutable()) : false;
 
+    let payload;
     if (hasCustomDetector) {
       const detected = await displayDetector();
       if (Array.isArray(detected)) {
-        const displays = detected.map((item, idx) => normalizeDisplay(item, idx));
+        const displays = annotateMirroredDisplays(
+          detected.map((item, idx) => normalizeDisplay(item, idx)),
+        );
         const browserExecutableFound = hasCustomLauncher ? true : nativeBrowserFound;
         const nativeKioskSupported = hasCustomLauncher ? true : browserExecutableFound;
-        return {
+        payload = {
           platform: process.platform,
           nativeKioskSupported,
           browserExecutableFound,
           displays,
           kioskState: getKioskState(),
         };
-      }
-      if (isPlainObject(detected)) {
+      } else if (isPlainObject(detected)) {
         const platform = typeof detected.platform === "string" ? detected.platform : process.platform;
         const rawDisplays = Array.isArray(detected.displays) ? detected.displays : [];
-        const displays = rawDisplays.map((item, idx) => normalizeDisplay(item, idx));
+        const displays = annotateMirroredDisplays(
+          rawDisplays.map((item, idx) => normalizeDisplay(item, idx)),
+        );
         const browserExecutableFound =
           typeof detected.browserExecutableFound === "boolean"
             ? detected.browserExecutableFound
@@ -911,7 +1115,7 @@ export function createChgkServer({
             : hasCustomLauncher
               ? true
               : browserExecutableFound;
-        return {
+        payload = {
           platform,
           nativeKioskSupported,
           browserExecutableFound,
@@ -921,57 +1125,82 @@ export function createChgkServer({
       }
     }
 
-    if (!allowNativeDetection) {
-      return {
-        platform: process.platform,
-        nativeKioskSupported: hasCustomLauncher,
-        browserExecutableFound: hasCustomLauncher,
-        displays: [],
-        kioskState: getKioskState(),
-      };
+    if (!payload) {
+      if (!allowNativeDetection) {
+        payload = {
+          platform: process.platform,
+          nativeKioskSupported: hasCustomLauncher,
+          browserExecutableFound: hasCustomLauncher,
+          displays: [],
+          kioskState: getKioskState(),
+        };
+      } else if (process.platform === "win32") {
+        const rawDisplays = await detectWindowsDisplaysDefault();
+        const displays = annotateMirroredDisplays(
+          rawDisplays.map((item, idx) => normalizeDisplay(item, idx)),
+        );
+        payload = {
+          platform: process.platform,
+          nativeKioskSupported: hasCustomLauncher || nativeBrowserFound,
+          browserExecutableFound: nativeBrowserFound,
+          displays,
+          kioskState: getKioskState(),
+        };
+      } else if (process.platform === "linux") {
+        const rawDisplays = await detectLinuxDisplaysDefault();
+        const displays = annotateMirroredDisplays(
+          rawDisplays.map((item, idx) => normalizeDisplay(item, idx)),
+        );
+        payload = {
+          platform: process.platform,
+          nativeKioskSupported: hasCustomLauncher || nativeBrowserFound,
+          browserExecutableFound: nativeBrowserFound,
+          displays,
+          kioskState: getKioskState(),
+        };
+      } else {
+        payload = {
+          platform: process.platform,
+          nativeKioskSupported: hasCustomLauncher,
+          browserExecutableFound: hasCustomLauncher,
+          displays: [],
+          kioskState: getKioskState(),
+        };
+      }
     }
 
-    if (process.platform === "win32") {
-      const rawDisplays = await detectWindowsDisplaysDefault();
-      const displays = rawDisplays.map((item, idx) => normalizeDisplay(item, idx));
-      return {
-        platform: process.platform,
-        nativeKioskSupported: hasCustomLauncher || nativeBrowserFound,
-        browserExecutableFound: nativeBrowserFound,
-        displays,
-        kioskState: getKioskState(),
-      };
-    }
+    recordLog("info", "server", "displays.detected", {
+      platform: payload.platform,
+      nativeKioskSupported: payload.nativeKioskSupported,
+      browserExecutableFound: payload.browserExecutableFound,
+      count: payload.displays.length,
+      displays: payload.displays.map((d) => ({
+        id: d.id,
+        isPrimary: d.isPrimary,
+        isMirrored: d.isMirrored,
+        bounds: d.bounds,
+        source: d.source,
+      })),
+    });
 
-    if (process.platform === "linux") {
-      const rawDisplays = await detectLinuxDisplaysDefault();
-      const displays = rawDisplays.map((item, idx) => normalizeDisplay(item, idx));
-      return {
-        platform: process.platform,
-        nativeKioskSupported: hasCustomLauncher || nativeBrowserFound,
-        browserExecutableFound: nativeBrowserFound,
-        displays,
-        kioskState: getKioskState(),
-      };
-    }
-
-    return {
-      platform: process.platform,
-      nativeKioskSupported: hasCustomLauncher,
-      browserExecutableFound: hasCustomLauncher,
-      displays: [],
-      kioskState: getKioskState(),
-    };
+    return payload;
   }
 
   async function stopKioskProcess() {
     const proc = activeKioskProc;
+    const profileDir = activeKioskProfileDir;
+    const wasActive = Boolean(proc || kioskState.active);
+    const prevPid = kioskState.pid;
+    const prevDisplayId = kioskState.displayId;
+
     activeKioskProc = null;
+    activeKioskProfileDir = null;
     kioskState = {
       active: false,
       pid: null,
       displayId: null,
       bounds: null,
+      fullscreen: false,
       url: null,
       args: [],
       startedAtMs: null,
@@ -987,6 +1216,51 @@ export function createChgkServer({
           // Process already exited
         }
       }
+
+      if ("exitCode" in proc && proc.exitCode === null && typeof proc.once === "function") {
+        await new Promise((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve();
+            }
+          };
+          const timer = setTimeout(() => {
+            if (proc.exitCode === null) {
+              if (process.platform === "win32" && Number.isFinite(proc.pid)) {
+                execFile(
+                  "taskkill",
+                  ["/PID", String(proc.pid), "/T", "/F"],
+                  { windowsHide: true },
+                  () => finish(),
+                );
+                return;
+              }
+              try {
+                proc.kill("SIGKILL");
+              } catch {
+                // Already exited
+              }
+            }
+            finish();
+          }, 600);
+          proc.once("exit", finish);
+        });
+      }
+    }
+
+    if (profileDir) {
+      await fsp.rm(profileDir, { recursive: true, force: true }).catch(() => {});
+    }
+
+    if (wasActive) {
+      recordLog("info", "server", "projector.close", {
+        pid: prevPid,
+        displayId: prevDisplayId,
+      });
+      broadcastProjectorState();
     }
   }
 
@@ -1358,19 +1632,39 @@ export function createChgkServer({
     let targetBounds;
     let targetDisplayId;
 
-    if (hasValidBodyBounds) {
+    if (matchedDisplay) {
+      targetBounds = { ...matchedDisplay.bounds };
+      targetDisplayId = matchedDisplay.id;
+    } else if (
+      requestedDisplayId &&
+      displays.length > 0 &&
+      !requestedDisplayId.startsWith("browser-screen-")
+    ) {
+      recordLog("warn", "server", "projector.launch_rejected", {
+        reason: "DISPLAY_NOT_FOUND",
+        requestedDisplayId,
+        availableDisplays: displays.map((d) => d.id),
+      });
+      sendJson(res, 200, {
+        ok: false,
+        error: "DISPLAY_NOT_FOUND",
+        message: `Выбранный экран «${requestedDisplayId}» не найден. Проверьте кабель HDMI и обновите список экранов.`,
+      });
+      return;
+    } else if (hasValidBodyBounds) {
       targetBounds = {
         x: Math.round(bx),
         y: Math.round(by),
         width: Math.round(bw),
         height: Math.round(bh),
       };
-      targetDisplayId = matchedDisplay?.id ?? requestedDisplayId;
-    } else if (matchedDisplay) {
-      targetBounds = { ...matchedDisplay.bounds };
-      targetDisplayId = matchedDisplay.id;
+      targetDisplayId = requestedDisplayId;
     } else {
-      const defaultDisplay = displays.find((d) => !d.isPrimary) ?? displays[0] ?? null;
+      const defaultDisplay =
+        displays.find((d) => !d.isPrimary && !d.isMirrored) ??
+        displays.find((d) => !d.isPrimary) ??
+        displays[0] ??
+        null;
       if (defaultDisplay) {
         targetBounds = { ...defaultDisplay.bounds };
         targetDisplayId = defaultDisplay.id;
@@ -1380,30 +1674,95 @@ export function createChgkServer({
       }
     }
 
+    const primaryDisplay = displays.find((d) => d.isPrimary) ?? null;
+    const isOverlappingPrimary = Boolean(
+      matchedDisplay?.isPrimary ||
+        matchedDisplay?.isMirrored ||
+        (!matchedDisplay &&
+          !hasValidBodyBounds &&
+          !displays.some((d) => !d.isPrimary && !d.isMirrored)) ||
+        (primaryDisplay &&
+          targetBounds.x === primaryDisplay.bounds.x &&
+          targetBounds.y === primaryDisplay.bounds.y),
+    );
+
+    const shouldFullscreen = body.forceFullscreen === true ? true : !isOverlappingPrimary;
+    let launchBounds;
+    if (shouldFullscreen) {
+      launchBounds = { ...targetBounds };
+    } else {
+      const w = Math.max(640, Math.round(targetBounds.width * 0.72));
+      const h = Math.max(400, Math.round(targetBounds.height * 0.72));
+      launchBounds = {
+        x: targetBounds.x + Math.round((targetBounds.width - w) / 2),
+        y: targetBounds.y + Math.round((targetBounds.height - h) / 2),
+        width: w,
+        height: h,
+      };
+    }
+
+    let warning = null;
+    if (!shouldFullscreen) {
+      warning = matchedDisplay?.isMirrored
+        ? "Включён режим дублирования (Mirror): проектор открыт в окне, чтобы не перекрыть пульт. Переключите мониторы в режим «Расширить» (Extend)."
+        : "Выбран основной экран пульта: проектор открыт в безопасном окне (Esc — закрыть), чтобы не перекрывать управление.";
+    }
+
     await stopKioskProcess();
 
     const actualPort = getServerPort();
-    const url = `http://localhost:${actualPort}/projector.html?kiosk=1`;
-    const profileDir = path.join(os.tmpdir(), "chgk-projector-kiosk-profile");
-    const args = buildKioskArgs({ url, bounds: targetBounds, profileDir });
+    const url = `http://localhost:${actualPort}/projector.html?kiosk=1&fullscreen=${shouldFullscreen ? 1 : 0}&targetX=${launchBounds.x}&targetY=${launchBounds.y}&targetW=${launchBounds.width}&targetH=${launchBounds.height}`;
+    const profileDir = await fsp.mkdtemp(path.join(os.tmpdir(), "chgk-projector-profile-"));
+    const defaultProfileDir = path.join(profileDir, "Default");
+    await fsp.mkdir(defaultProfileDir, { recursive: true });
+    await fsp.writeFile(
+      path.join(defaultProfileDir, "Preferences"),
+      JSON.stringify({
+        browser: {
+          window_placement: {
+            left: launchBounds.x,
+            top: launchBounds.y,
+            right: launchBounds.x + launchBounds.width,
+            bottom: launchBounds.y + launchBounds.height,
+            maximized: false,
+            work_area_left: targetBounds.x,
+            work_area_top: targetBounds.y,
+            work_area_right: targetBounds.x + targetBounds.width,
+            work_area_bottom: targetBounds.y + targetBounds.height,
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const args = buildKioskArgs({
+      url,
+      bounds: launchBounds,
+      profileDir,
+      fullscreen: shouldFullscreen,
+      platform: process.platform,
+      env: process.env,
+    });
 
     let proc;
     try {
       if (hasCustomLauncher) {
         proc = await kioskLauncher({
           url,
-          bounds: targetBounds,
+          bounds: launchBounds,
           displayId: targetDisplayId,
           profileDir,
           args,
+          fullscreen: shouldFullscreen,
         });
       } else {
         proc = spawn(browserExe, args, {
-          stdio: "ignore",
+          stdio: ["ignore", "ignore", "pipe"],
           windowsHide: false,
         });
       }
     } catch (err) {
+      await fsp.rm(profileDir, { recursive: true, force: true }).catch(() => {});
       sendJson(res, 200, {
         ok: false,
         fallbackToBrowser: true,
@@ -1413,6 +1772,7 @@ export function createChgkServer({
     }
 
     if (proc === false || proc === null) {
+      await fsp.rm(profileDir, { recursive: true, force: true }).catch(() => {});
       sendJson(res, 200, {
         ok: false,
         fallbackToBrowser: true,
@@ -1421,30 +1781,77 @@ export function createChgkServer({
       return;
     }
 
+    if (proc?.stderr && typeof proc.stderr.on === "function") {
+      const stderrChunks = [];
+      let stderrBytes = 0;
+      let stderrLogged = false;
+      const flushStderr = () => {
+        if (stderrLogged || stderrBytes === 0) {
+          return;
+        }
+        stderrLogged = true;
+        const text = Buffer.concat(stderrChunks).toString("utf8").slice(0, 4096).trim();
+        if (text) {
+          recordLog("warn", "server", "projector.stderr", {
+            pid: Number.isFinite(proc?.pid) ? proc.pid : null,
+            stderr: text,
+          });
+        }
+      };
+      proc.stderr.on("data", (chunk) => {
+        if (stderrBytes >= 4096) {
+          return;
+        }
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+        const slice = buf.subarray(0, 4096 - stderrBytes);
+        stderrChunks.push(slice);
+        stderrBytes += slice.length;
+      });
+      proc.stderr.on("end", flushStderr);
+    }
+
     activeKioskProc = proc;
+    activeKioskProfileDir = profileDir;
     kioskState = {
       active: true,
       pid: Number.isFinite(proc?.pid) ? proc.pid : null,
       displayId: targetDisplayId,
-      bounds: { ...targetBounds },
+      bounds: { ...launchBounds },
+      fullscreen: shouldFullscreen,
       url,
       args: [...args],
       startedAtMs: Date.now(),
     };
 
     if (typeof proc?.on === "function") {
-      const clearIfCurrent = () => {
+      let exitHandled = false;
+      const clearIfCurrent = (codeOrErr, signal) => {
+        if (exitHandled) {
+          return;
+        }
+        exitHandled = true;
         if (activeKioskProc === proc) {
           activeKioskProc = null;
+          activeKioskProfileDir = null;
           kioskState = {
             active: false,
             pid: null,
             displayId: null,
             bounds: null,
+            fullscreen: false,
             url: null,
             args: [],
             startedAtMs: null,
           };
+          void fsp.rm(profileDir, { recursive: true, force: true }).catch(() => {});
+          recordLog("info", "server", "projector.exit", {
+            pid: Number.isFinite(proc?.pid) ? proc.pid : null,
+            displayId: targetDisplayId,
+            code: typeof codeOrErr === "number" ? codeOrErr : null,
+            signal: typeof signal === "string" ? signal : null,
+            error: codeOrErr instanceof Error ? codeOrErr.message : null,
+          });
+          broadcastProjectorState();
         }
       };
       proc.on("exit", clearIfCurrent);
@@ -1452,9 +1859,20 @@ export function createChgkServer({
       proc.on("error", clearIfCurrent);
     }
 
+    recordLog("info", "server", "projector.launch", {
+      pid: kioskState.pid,
+      displayId: targetDisplayId,
+      bounds: launchBounds,
+      fullscreen: shouldFullscreen,
+      warning,
+    });
+    broadcastProjectorState();
+
     sendJson(res, 200, {
       ok: true,
       mode: "native-kiosk",
+      fullscreen: shouldFullscreen,
+      warning,
       kioskState: getKioskState(),
     });
   }
@@ -1475,6 +1893,83 @@ export function createChgkServer({
       ok: true,
       kioskState: getKioskState(),
     });
+  }
+
+  async function handleLogs(req, res, rawUrl) {
+    if (req.method === "POST") {
+      const parsed = await readJsonBody(req, res, MAX_LOG_BODY_BYTES);
+      if (!parsed) {
+        return;
+      }
+
+      const rawList = Array.isArray(parsed.entries)
+        ? parsed.entries.slice(0, MAX_LOG_POST_ENTRIES)
+        : [parsed];
+
+      let recorded = 0;
+      for (const item of rawList) {
+        if (!isPlainObject(item)) {
+          continue;
+        }
+        recordLog(item.level, item.source ?? "client", item.event ?? "client.event", item.data ?? {});
+        recorded += 1;
+      }
+
+      sendJson(res, 200, { ok: true, recorded });
+      return;
+    }
+
+    if (req.method === "GET") {
+      const parsedUrl = new URL(rawUrl, "http://localhost");
+      const format = parsedUrl.searchParams.get("format");
+      const isDownload = parsedUrl.searchParams.get("download") === "1";
+
+      if (enableFileLogging) {
+        await logWriteChain;
+      }
+
+      if (format === "json") {
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            logFile: enableFileLogging ? logFilePath : null,
+            count: logEntries.length,
+            entries: [...logEntries],
+          },
+          { "Cache-Control": "no-store" },
+        );
+        return;
+      }
+
+      const bufferedText = logEntries.map((entry) => formatLogLine(entry)).join("");
+      let outText = bufferedText;
+      if (enableFileLogging) {
+        try {
+          const diskText = await fsp.readFile(logFilePath, "utf8");
+          if (diskText.length > bufferedText.length) {
+            outText = diskText;
+          }
+        } catch {
+          // File may not exist yet; use bufferedText
+        }
+      }
+
+      const headers = {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Content-Length": Buffer.byteLength(outText),
+        "Cache-Control": "no-store",
+      };
+      if (isDownload) {
+        headers["Content-Disposition"] = 'attachment; filename="chgk-diagnostics.log"';
+      }
+      res.writeHead(200, headers);
+      res.end(outText);
+      return;
+    }
+
+    sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET, POST" });
   }
 
   async function handleRequest(req, res) {
@@ -1548,6 +2043,11 @@ export function createChgkServer({
 
     if (rawPath === "/api/projector/close") {
       await handleProjectorClose(req, res);
+      return;
+    }
+
+    if (rawPath === "/api/logs") {
+      await handleLogs(req, res, rawUrl);
       return;
     }
 
@@ -1664,6 +2164,7 @@ export function createChgkServer({
           if (entry.socket === wsClient) {
             obsClients.delete(key);
             obsChanged = true;
+            recordLog("info", "server", "obs.disconnect", { clientId: key });
           }
         }
         if (obsChanged) {
@@ -1891,6 +2392,10 @@ export function createChgkServer({
         { userAgent: String(req.headers["user-agent"] || "") },
         { transport: "ws", socketRef: wsClient },
       );
+      recordLog("info", "server", "obs.connect", {
+        clientId,
+        userAgent: String(req.headers["user-agent"] || "").slice(0, 256),
+      });
     }
 
     sendWsJson(wsClient, {
@@ -1899,6 +2404,7 @@ export function createChgkServer({
       state: getSyncState(),
       obsTelemetry: getObsTelemetry(),
       network: getNetworkInfo(),
+      kioskState: getKioskState(),
     });
 
     if (role === "obs") {
@@ -1917,6 +2423,7 @@ export function createChgkServer({
     }
 
     await stopKioskProcess();
+    await logWriteChain;
 
     for (const wsClient of [...wsClients]) {
       wsClient.closed = true;

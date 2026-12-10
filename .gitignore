@@ -9,3 +9,5 @@ Thumbs.db
 __pycache__/
 *.py[cod]
 .projector-profile/
+logs/
+

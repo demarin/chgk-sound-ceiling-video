@@ -171,7 +171,7 @@ describe("ChGK Stage 02 UI, Engines & Integration Contracts", () => {
   let port;
 
   before(async () => {
-    app = createChgkServer({ rootDir: ROOT_DIR, keepAliveMs: 0 });
+    app = createChgkServer({ rootDir: ROOT_DIR, keepAliveMs: 0, enableFileLogging: false });
     await new Promise((resolve) => {
       app.server.listen(0, "127.0.0.1", () => {
         port = app.server.address().port;
@@ -236,6 +236,7 @@ describe("ChGK Stage 02 UI, Engines & Integration Contracts", () => {
       "toggle-hotkeys",
       "btn-open-projector",
       "btn-panic-stop",
+      "btn-download-logs",
       "cue-zone-primary",
       "cue-zone-secondary",
       "ceiling-preview-stage",
@@ -259,6 +260,7 @@ describe("ChGK Stage 02 UI, Engines & Integration Contracts", () => {
       "projector-sync-status",
       "projector-mode-label",
       "btn-fullscreen",
+      "btn-close-window",
     ];
 
     for (const id of requiredProjectorIds) {
@@ -369,23 +371,30 @@ describe("ChGK Stage 02 UI, Engines & Integration Contracts", () => {
   });
 
   it("satisfies BroadcastChannel, SSE sync, POST /api/sync, and CSS state selector contracts", async () => {
-    const [projectorJs, operatorJs, stylesCss] = await Promise.all([
+    const [projectorJs, operatorJs, obsAudioJs, stylesCss] = await Promise.all([
       fsp.readFile(path.join(ROOT_DIR, "public/js/projector-app.js"), "utf8"),
       fsp.readFile(path.join(ROOT_DIR, "public/js/operator-app.js"), "utf8"),
+      fsp.readFile(path.join(ROOT_DIR, "public/js/obs-audio-app.js"), "utf8"),
       fsp.readFile(path.join(ROOT_DIR, "public/css/styles.css"), "utf8"),
     ]);
 
     assert.ok(projectorJs.includes('BroadcastChannel("chgk-show-bus")'));
     assert.ok(projectorJs.includes('EventSource("/api/events")'));
     assert.match(projectorJs, /addEventListener\(\s*["']sync["']/);
+    assert.ok(projectorJs.includes('"/api/projector/close"'));
+    assert.ok(projectorJs.includes("Escape"));
 
     assert.ok(operatorJs.includes('BroadcastChannel("chgk-show-bus")'));
     assert.ok(operatorJs.includes('"/api/sync"'));
+    assert.ok(operatorJs.includes("isAudioEnded"));
+    assert.ok(obsAudioJs.includes("AUDIO_ENDED_HOLD_VIDEO"));
+    assert.ok(obsAudioJs.includes("state.audioEnded"));
 
     for (const requiredSelector of [
       '[data-state="idle"]',
       '[data-state="active"]',
       '[data-state="fading"]',
+      '[data-video-hold="true"]',
       ".is-warn",
       ".is-end",
     ]) {

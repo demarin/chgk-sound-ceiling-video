@@ -6,12 +6,29 @@
 import { IDLE_CEILING_VIDEO, getCueById } from "./catalog.js";
 import { ChgkVideoEngine } from "./video-engine.js";
 
+function postProjectorLog(event, data = {}, level = "info") {
+  if (typeof globalThis.fetch !== "function") {
+    return;
+  }
+  try {
+    void fetch("/api/logs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ level, source: "projector", event, data }),
+      keepalive: true,
+    }).catch(() => {});
+  } catch {
+    // Non-blocking telemetry
+  }
+}
+
 function initProjectorApp() {
   const stageEl = document.getElementById("projector-stage");
   const hudEl = document.getElementById("projector-hud");
   const syncStatusEl = document.getElementById("projector-sync-status");
   const modeLabelEl = document.getElementById("projector-mode-label");
   const btnFullscreen = document.getElementById("btn-fullscreen");
+  const btnCloseWindow = document.getElementById("btn-close-window");
 
   if (!stageEl) {
     return;
@@ -174,6 +191,52 @@ function initProjectorApp() {
   }
   scheduleHudAutoHide();
 
+  // Boot placement verification + telemetry
+  const searchParams = new URLSearchParams(globalThis.location?.search ?? "");
+  const rawTargetX = searchParams.get("targetX");
+  const rawTargetY = searchParams.get("targetY");
+  const rawTargetW = searchParams.get("targetW");
+  const rawTargetH = searchParams.get("targetH");
+  const targetX = rawTargetX !== null && rawTargetX !== "" ? Number(rawTargetX) : Number.NaN;
+  const targetY = rawTargetY !== null && rawTargetY !== "" ? Number(rawTargetY) : Number.NaN;
+  const targetW = rawTargetW !== null && rawTargetW !== "" ? Number(rawTargetW) : Number.NaN;
+  const targetH = rawTargetH !== null && rawTargetH !== "" ? Number(rawTargetH) : Number.NaN;
+
+  let attemptedReposition = false;
+  if (
+    Number.isFinite(targetX) &&
+    Number.isFinite(targetY) &&
+    Number.isFinite(targetW) &&
+    Number.isFinite(targetH) &&
+    targetW > 0 &&
+    targetH > 0
+  ) {
+    if (
+      Math.abs((window.screenX ?? 0) - targetX) > 32 ||
+      Math.abs((window.screenY ?? 0) - targetY) > 32
+    ) {
+      attemptedReposition = true;
+      try {
+        window.moveTo(targetX, targetY);
+        window.resizeTo(targetW, targetH);
+      } catch {
+        // Ignore window placement restriction
+      }
+    }
+  }
+
+  postProjectorLog("projector.placement", {
+    targetX: Number.isFinite(targetX) ? targetX : null,
+    targetY: Number.isFinite(targetY) ? targetY : null,
+    targetW: Number.isFinite(targetW) ? targetW : null,
+    targetH: Number.isFinite(targetH) ? targetH : null,
+    screenX: window.screenX ?? null,
+    screenY: window.screenY ?? null,
+    innerWidth: window.innerWidth,
+    innerHeight: window.innerHeight,
+    attemptedReposition,
+  });
+
   // Fullscreen toggle (button click or double-click stage)
   async function toggleFullscreen() {
     try {
@@ -187,9 +250,80 @@ function initProjectorApp() {
     }
   }
 
+  let closingInProgress = false;
+  async function closeProjectorWindow(reason = "user") {
+    if (closingInProgress) {
+      return;
+    }
+    closingInProgress = true;
+    postProjectorLog("projector.window_close", { reason });
+    try {
+      channel?.postMessage({ type: "PROJECTOR_CLOSED", reason });
+    } catch {
+      // Ignore closed BroadcastChannel
+    }
+    try {
+      await fetch("/api/projector/close", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+        keepalive: true,
+      }).catch(() => {});
+    } catch {
+      // Ignore network error during close
+    }
+    if (document.fullscreenElement) {
+      try {
+        await document.exitFullscreen();
+      } catch {
+        // Ignore fullscreen exit rejection
+      }
+    }
+    try {
+      window.close();
+    } catch {
+      // Ignore window.close restriction
+    }
+  }
+
   btnFullscreen?.addEventListener("click", (e) => {
     e.stopPropagation();
     void toggleFullscreen();
+  });
+
+  btnCloseWindow?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    void closeProjectorWindow("hud-button");
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Escape" || e.key === "Escape") {
+      e.preventDefault();
+      void closeProjectorWindow("escape-key");
+    }
+  });
+
+  window.addEventListener("error", (e) => {
+    postProjectorLog(
+      "projector.error",
+      {
+        message: e.message ?? "Unknown error",
+        filename: e.filename ?? null,
+        lineno: e.lineno ?? null,
+        colno: e.colno ?? null,
+      },
+      "error",
+    );
+  });
+
+  window.addEventListener("unhandledrejection", (e) => {
+    postProjectorLog(
+      "projector.unhandledrejection",
+      {
+        reason: e.reason instanceof Error ? e.reason.message : String(e.reason ?? "Unknown rejection"),
+      },
+      "error",
+    );
   });
 
   stageEl.addEventListener("dblclick", () => {

@@ -229,7 +229,7 @@ function initObsAudioApp() {
       const offsetSec = Math.max(0, baseOffsetSec + waitDeltaSec);
 
       const cue = state.activeCueId ? getCueById(state.activeCueId) : null;
-      if (cue && offsetSec < cue.durationSec - 0.1) {
+      if (cue && !state.audioEnded && offsetSec < cue.durationSec - 0.1) {
         audioEngine.fadeOutAll(Math.min(250, fadeDurationMs));
         void audioEngine.startCue(cue.id, {
           isCrossfade: false,
@@ -258,6 +258,9 @@ function initObsAudioApp() {
           break;
         case "NATURAL_END_TO_IDLE":
           audioEngine.fadeOutAll(150);
+          break;
+        case "AUDIO_ENDED_HOLD_VIDEO":
+          audioEngine.fadeOutAll(120);
           break;
         default:
           break;

@@ -108,6 +108,24 @@
       background: rgba(229, 184, 75, 0.28);
       border-color: #e5b84b;
     }
+
+    #btn-close-window {
+      appearance: none;
+      border: 1px solid rgba(239, 68, 68, 0.65);
+      background: rgba(220, 38, 38, 0.22);
+      color: #fecaca;
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: background 150ms ease, border-color 150ms ease;
+    }
+
+    #btn-close-window:hover {
+      background: rgba(220, 38, 38, 0.42);
+      border-color: #ef4444;
+    }
   </style>
 </head>
 <body>
@@ -119,6 +137,8 @@
     <span id="projector-mode-label">Фон (Idle)</span>
     <span class="hud-sep" aria-hidden="true"></span>
     <button id="btn-fullscreen" type="button">На весь экран (F11 / Двойной клик)</button>
+    <span class="hud-sep" aria-hidden="true"></span>
+    <button id="btn-close-window" type="button" title="Закрыть окно проектора (Esc)">✕ Закрыть (Esc)</button>
   </aside>
 
   <script type="module" src="/js/projector-app.js"></script>

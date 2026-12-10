@@ -68,6 +68,7 @@ function defineCue({
   durationSec,
   beeps = EMPTY_BEEPS,
   visualPreset,
+  holdVideoOnEnd = false,
 }) {
   return Object.freeze({
     id,
@@ -81,6 +82,7 @@ function defineCue({
     beeps,
     synthPreset: id,
     visualPreset,
+    holdVideoOnEnd: Boolean(holdVideoOnEnd),
   });
 }
 
@@ -291,6 +293,7 @@ export const CUES = Object.freeze([
     variant: "default",
     durationSec: 25,
     visualPreset: "specials",
+    holdVideoOnEnd: true,
   }),
   defineCue({
     id: "music_pause",
@@ -302,6 +305,7 @@ export const CUES = Object.freeze([
     variant: "default",
     durationSec: 20,
     visualPreset: "specials",
+    holdVideoOnEnd: true,
   }),
 
   // Finale

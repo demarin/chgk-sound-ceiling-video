@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import net from "node:net";
+import os from "node:os";
 import { execFile, spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,7 +13,12 @@ import { fileURLToPath } from "node:url";
 import { CUE_BY_ID } from "../public/js/catalog.js";
 import { SYNTH_PRESETS, ChgkAudioEngine } from "../public/js/audio-engine.js";
 import { ScreenTargetController } from "../public/js/operator-app.js";
-import { createChgkServer, buildKioskArgs, parseLinuxXrandrDisplays } from "../server.mjs";
+import {
+  createChgkServer,
+  buildKioskArgs,
+  parseLinuxXrandrDisplays,
+  annotateMirroredDisplays,
+} from "../server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -454,7 +460,7 @@ describe("Stage 03 — RFC 6455 WebSocket /ws, OBS Telemetry & Network API", () 
   let port;
 
   before(async () => {
-    app = createChgkServer({ rootDir: ROOT_DIR, keepAliveMs: 0 });
+    app = createChgkServer({ rootDir: ROOT_DIR, keepAliveMs: 0, enableFileLogging: false });
     await new Promise((resolve) => {
       app.server.listen(0, "127.0.0.1", () => {
         port = app.server.address().port;
@@ -689,25 +695,42 @@ describe("Stage 03 — RFC 6455 WebSocket /ws, OBS Telemetry & Network API", () 
 });
 
 describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () => {
-  it("builds exact Chromium --app --kiosk flags via buildKioskArgs()", () => {
-    const args = buildKioskArgs({
+  it("builds safe non-locking Chromium --app --start-fullscreen flags via buildKioskArgs()", () => {
+    const argsWin = buildKioskArgs({
       url: "http://localhost:3000/projector.html?kiosk=1",
       bounds: { x: 1920, y: 0, width: 1920, height: 1080 },
       profileDir: "/tmp/chgk-kiosk",
+      fullscreen: true,
+      platform: "win32",
     });
 
-    assert.deepEqual(args, [
+    assert.equal(argsWin.includes("--kiosk"), false, "--kiosk must NEVER be present");
+    assert.deepEqual(argsWin, [
       "--user-data-dir=/tmp/chgk-kiosk",
       "--app=http://localhost:3000/projector.html?kiosk=1",
       "--window-position=1920,0",
       "--window-size=1920,1080",
-      "--kiosk",
+      "--start-fullscreen",
       "--autoplay-policy=no-user-gesture-required",
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-infobars",
       "--disable-session-crashed-bubble",
     ]);
+
+    const argsLinuxWindowed = buildKioskArgs({
+      url: "http://localhost:3000/projector.html?kiosk=1",
+      bounds: { x: 200, y: 150, width: 1382, height: 778 },
+      profileDir: "/tmp/chgk-kiosk-linux",
+      fullscreen: false,
+      platform: "linux",
+      env: { DISPLAY: ":0" },
+    });
+
+    assert.equal(argsLinuxWindowed.includes("--kiosk"), false);
+    assert.equal(argsLinuxWindowed.includes("--start-fullscreen"), false);
+    assert.ok(argsLinuxWindowed.includes("--ozone-platform=x11"));
+    assert.ok(argsLinuxWindowed.includes("--class=chgk-projector"));
   });
 
   it("normalizes displays, launches native kiosk with exact flags, kills previous process on relaunch, and closes cleanly", async () => {
@@ -718,6 +741,7 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
     const app = createChgkServer({
       rootDir: ROOT_DIR,
       keepAliveMs: 0,
+      enableFileLogging: false,
       displayDetector: async () => [
         {
           DeviceName: "\\\\.\\DISPLAY1",
@@ -730,9 +754,9 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
           Bounds: { X: 1920, Y: 0, Width: 1920, Height: 1080 },
         },
       ],
-      kioskLauncher: async ({ url, bounds, displayId, profileDir, args }) => {
+      kioskLauncher: async ({ url, bounds, displayId, profileDir, args, fullscreen }) => {
         const pid = nextPid++;
-        launchedCalls.push({ pid, url, bounds, displayId, profileDir, args });
+        launchedCalls.push({ pid, url, bounds, displayId, profileDir, args, fullscreen });
         const listeners = new Map();
         return {
           pid,
@@ -765,36 +789,48 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
         id: "\\\\.\\DISPLAY2",
         label: "Экран 2 (1920\u00d71080, Внешний)",
         isPrimary: false,
+        isMirrored: false,
         bounds: { x: 1920, y: 0, width: 1920, height: 1080 },
         source: "native",
       });
 
-      // Launch on external display
+      // Launch on external display (even if stale body.bounds=(0,0) are sent, matchedDisplay.bounds wins)
       const launch1 = await httpRequest({
         port,
         method: "POST",
         reqPath: "/api/projector/launch",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ displayId: "\\\\.\\DISPLAY2" }),
+        body: JSON.stringify({
+          displayId: "\\\\.\\DISPLAY2",
+          bounds: { x: 0, y: 0, width: 800, height: 600 },
+        }),
       });
       assert.equal(launch1.statusCode, 200);
       const launch1Json = JSON.parse(launch1.text);
       assert.equal(launch1Json.ok, true);
       assert.equal(launch1Json.mode, "native-kiosk");
+      assert.equal(launch1Json.fullscreen, true);
+      assert.equal(launch1Json.warning, null);
       assert.equal(launch1Json.kioskState.active, true);
       assert.equal(launch1Json.kioskState.pid, 9001);
 
       assert.equal(launchedCalls.length, 1);
-      assert.equal(launchedCalls[0].url, `http://localhost:${port}/projector.html?kiosk=1`);
-      assert.ok(launchedCalls[0].args.includes("--kiosk"));
+      assert.deepEqual(launchedCalls[0].bounds, { x: 1920, y: 0, width: 1920, height: 1080 });
+      assert.ok(
+        launchedCalls[0].url.startsWith(
+          `http://localhost:${port}/projector.html?kiosk=1&fullscreen=1&targetX=1920&targetY=0&targetW=1920&targetH=1080`,
+        ),
+      );
+      assert.equal(launchedCalls[0].args.includes("--kiosk"), false);
+      assert.ok(launchedCalls[0].args.includes("--start-fullscreen"));
       assert.ok(launchedCalls[0].args.includes("--window-position=1920,0"));
       assert.ok(launchedCalls[0].args.includes("--window-size=1920,1080"));
       assert.ok(launchedCalls[0].args.includes("--autoplay-policy=no-user-gesture-required"));
       assert.ok(
-        launchedCalls[0].args.includes(`--app=http://localhost:${port}/projector.html?kiosk=1`),
+        launchedCalls[0].args.includes(`--app=${launchedCalls[0].url}`),
       );
 
-      // Relaunch on primary display -> must kill previous process 9001 first
+      // Relaunch on primary display -> must kill previous process 9001 first & use safe windowed fallback
       const launch2 = await httpRequest({
         port,
         method: "POST",
@@ -805,6 +841,9 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
       assert.equal(launch2.statusCode, 200);
       const launch2Json = JSON.parse(launch2.text);
       assert.equal(launch2Json.kioskState.pid, 9002);
+      assert.equal(launch2Json.fullscreen, false);
+      assert.ok(typeof launch2Json.warning === "string" && launch2Json.warning.length > 0);
+      assert.equal(launchedCalls[1].args.includes("--start-fullscreen"), false);
       assert.deepEqual(killedPids, [9001]);
 
       // Close projector -> must kill 9002 and mark inactive
@@ -825,10 +864,83 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
     }
   });
 
+  it("detects mirrored displays, launches mirrored HDMI-1 windowed, and rejects disconnected displayId", async () => {
+    const mirroredStdout = [
+      "eDP-1 connected primary 1920x1080+0+0",
+      "HDMI-1 connected 1920x1080+0+0",
+    ].join("\n");
+    const parsedMirror = parseLinuxXrandrDisplays(mirroredStdout);
+    assert.equal(parsedMirror.length, 2);
+    assert.equal(parsedMirror[0].isMirrored, false);
+    assert.equal(parsedMirror[1].isMirrored, true);
+    assert.match(parsedMirror[1].label, /Зеркало основного/);
+
+    const launched = [];
+    let currentDisplays = parsedMirror;
+    const mirrorApp = createChgkServer({
+      rootDir: ROOT_DIR,
+      keepAliveMs: 0,
+      enableFileLogging: false,
+      displayDetector: async () => currentDisplays,
+      kioskLauncher: async (info) => {
+        launched.push(info);
+        return { pid: 7777, on() {}, kill() {} };
+      },
+    });
+
+    let port;
+    await new Promise((resolve) => {
+      mirrorApp.server.listen(0, "127.0.0.1", () => {
+        port = mirrorApp.server.address().port;
+        resolve();
+      });
+    });
+
+    try {
+      // Launch on mirrored HDMI-1 -> must NOT use --start-fullscreen, centered 72% window
+      const mirrorLaunch = await httpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/projector/launch",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ displayId: "HDMI-1" }),
+      });
+      assert.equal(mirrorLaunch.statusCode, 200);
+      const mirrorJson = JSON.parse(mirrorLaunch.text);
+      assert.equal(mirrorJson.ok, true);
+      assert.equal(mirrorJson.fullscreen, false);
+      assert.ok(mirrorJson.warning && mirrorJson.warning.includes("Mirror"));
+      assert.equal(launched.length, 1);
+      assert.equal(launched[0].args.includes("--start-fullscreen"), false);
+      assert.equal(launched[0].bounds.width, Math.round(1920 * 0.72));
+      assert.equal(launched[0].bounds.height, Math.round(1080 * 0.72));
+
+      // Disconnect HDMI-1 -> launching HDMI-1 returns DISPLAY_NOT_FOUND without launching on primary
+      currentDisplays = [parsedMirror[0]];
+      const missingRes = await httpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/projector/launch",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ displayId: "HDMI-1" }),
+      });
+      assert.equal(missingRes.statusCode, 200);
+      const missingJson = JSON.parse(missingRes.text);
+      assert.equal(missingJson.ok, false);
+      assert.equal(missingJson.error, "DISPLAY_NOT_FOUND");
+      assert.equal(launched.length, 1);
+    } finally {
+      await mirrorApp.close();
+    }
+
+    assert.deepEqual(annotateMirroredDisplays([]), []);
+  });
+
   it("returns fallbackToBrowser: true on non-Windows hosts without custom launcher and drives ScreenTargetController fallback", async () => {
     const app = createChgkServer({
       rootDir: ROOT_DIR,
       keepAliveMs: 0,
+      enableFileLogging: false,
       allowNativeDetection: false,
       displayDetector: async () => ({
         platform: "linux",
@@ -871,6 +983,7 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
     const appNoDetector = createChgkServer({
       rootDir: ROOT_DIR,
       keepAliveMs: 0,
+      enableFileLogging: false,
       allowNativeDetection: false,
     });
 
@@ -1013,6 +1126,7 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
     const kioskServerApp = createChgkServer({
       rootDir: ROOT_DIR,
       keepAliveMs: 0,
+      enableFileLogging: false,
       displayDetector: async () => [
         { id: "DISP1", isPrimary: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 } },
         { id: "DISP2", isPrimary: false, bounds: { x: 1920, y: 0, width: 1920, height: 1080 } },
@@ -1048,6 +1162,43 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
       await nativeCtrl.closeProjector();
       assert.equal(nativeCtrl.isOpen(), false);
       assert.deepEqual(kioskKills, [4242]);
+
+      // Disconnected external display in ScreenTargetController returns DISPLAY_NOT_FOUND without launching
+      let fetchCalls = 0;
+      const disconnectedDisplaysApp = createChgkServer({
+        rootDir: ROOT_DIR,
+        keepAliveMs: 0,
+        enableFileLogging: false,
+        displayDetector: async () =>
+          fetchCalls++ === 0
+            ? [
+                { id: "eDP-1", isPrimary: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 } },
+                { id: "HDMI-1", isPrimary: false, bounds: { x: 1920, y: 0, width: 1920, height: 1080 } },
+              ]
+            : [{ id: "eDP-1", isPrimary: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 } }],
+        kioskLauncher: async () => {
+          throw new Error("Must not launch on disconnected display");
+        },
+      });
+      let discPort;
+      await new Promise((resolve) => {
+        disconnectedDisplaysApp.server.listen(0, "127.0.0.1", () => {
+          discPort = disconnectedDisplaysApp.server.address().port;
+          resolve();
+        });
+      });
+      try {
+        globalThis.fetch = (url, opts) => origFetch(`http://127.0.0.1:${discPort}${url}`, opts);
+        const discCtrl = new ScreenTargetController();
+        await discCtrl.detectDisplays();
+        assert.equal(discCtrl.getSelectedDisplay()?.id, "HDMI-1");
+        const discRes = await discCtrl.openProjector();
+        assert.equal(discRes.ok, false);
+        assert.equal(discRes.error, "DISPLAY_NOT_FOUND");
+        assert.equal(discCtrl.isOpen(), false);
+      } finally {
+        await disconnectedDisplaysApp.close();
+      }
     } finally {
       globalThis.fetch = origFetch;
       await kioskServerApp.close();
@@ -1204,7 +1355,7 @@ describe("Stage 03 — Static Assets, Transparent OBS CSS & DOM/UI Contracts", (
   let port;
 
   before(async () => {
-    app = createChgkServer({ rootDir: ROOT_DIR, keepAliveMs: 0 });
+    app = createChgkServer({ rootDir: ROOT_DIR, keepAliveMs: 0, enableFileLogging: false });
     await new Promise((resolve) => {
       app.server.listen(0, "127.0.0.1", () => {
         port = app.server.address().port;
@@ -1302,6 +1453,7 @@ describe("Linux xrandr display detection and start-linux.sh launcher", () => {
       id: "eDP-1",
       label: "eDP-1 (1920\u00d71080, Основной)",
       isPrimary: true,
+      isMirrored: false,
       bounds: { x: 0, y: 0, width: 1920, height: 1080 },
       source: "linux-xrandr",
     });
@@ -1309,6 +1461,7 @@ describe("Linux xrandr display detection and start-linux.sh launcher", () => {
       id: "HDMI-1",
       label: "HDMI-1 (1920\u00d71080, Внешний)",
       isPrimary: false,
+      isMirrored: false,
       bounds: { x: 1920, y: 0, width: 1920, height: 1080 },
       source: "linux-xrandr",
     });
@@ -1414,6 +1567,124 @@ describe("Linux xrandr display detection and start-linux.sh launcher", () => {
         child.kill("SIGKILL");
         await exitPromise;
       }
+    }
+  });
+});
+
+describe("Stage 09 — Structured Diagnostic Logging (/api/logs & logs/chgk.log)", () => {
+  it("records server and client events to memory and chgk.log, and serves JSON and attachment download", async () => {
+    const tmpLogDir = await fsp.mkdtemp(path.join(os.tmpdir(), "chgk-logs-test-"));
+    const logApp = createChgkServer({
+      rootDir: ROOT_DIR,
+      logDir: tmpLogDir,
+      enableFileLogging: true,
+      keepAliveMs: 0,
+    });
+
+    let port;
+    await new Promise((resolve) => {
+      logApp.server.listen(0, "127.0.0.1", () => {
+        port = logApp.server.address().port;
+        resolve();
+      });
+    });
+
+    try {
+      const postSingle = await httpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/logs",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          level: "info",
+          source: "operator",
+          event: "operator.test_event",
+          data: { detail: "ok", count: 2 },
+        }),
+      });
+      assert.equal(postSingle.statusCode, 200);
+      assert.deepEqual(JSON.parse(postSingle.text), { ok: true, recorded: 1 });
+
+      const postBatch = await httpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/logs",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          entries: [
+            { level: "warn", source: "projector", event: "projector.test_warn", data: { x: 1 } },
+            { level: "error", source: "projector", event: "projector.test_err", data: { msg: "boom" } },
+          ],
+        }),
+      });
+      assert.equal(postBatch.statusCode, 200);
+      assert.deepEqual(JSON.parse(postBatch.text), { ok: true, recorded: 2 });
+
+      const jsonRes = await httpRequest({ port, reqPath: "/api/logs?format=json" });
+      assert.equal(jsonRes.statusCode, 200);
+      assert.match(jsonRes.headers["content-type"], /application\/json/);
+      const jsonData = JSON.parse(jsonRes.text);
+      assert.equal(jsonData.ok, true);
+      assert.equal(jsonData.logFile, path.join(tmpLogDir, "chgk.log"));
+      assert.ok(jsonData.entries.some((e) => e.event === "server.init"));
+      assert.ok(jsonData.entries.some((e) => e.event === "operator.test_event"));
+      assert.ok(jsonData.entries.some((e) => e.event === "projector.test_warn"));
+      assert.ok(jsonData.entries.some((e) => e.event === "projector.test_err"));
+
+      const dlRes = await httpRequest({ port, reqPath: "/api/logs?download=1" });
+      assert.equal(dlRes.statusCode, 200);
+      assert.equal(dlRes.headers["content-type"], "text/plain; charset=utf-8");
+      assert.equal(
+        dlRes.headers["content-disposition"],
+        'attachment; filename="chgk-diagnostics.log"',
+      );
+      assert.ok(dlRes.text.includes("server.init"));
+      assert.ok(dlRes.text.includes("operator.test_event"));
+
+      const badMethodRes = await httpRequest({ port, method: "DELETE", reqPath: "/api/logs" });
+      assert.equal(badMethodRes.statusCode, 405);
+      assert.equal(badMethodRes.headers.allow, "GET, POST");
+
+      const diskText = await fsp.readFile(path.join(tmpLogDir, "chgk.log"), "utf8");
+      assert.ok(diskText.includes("server.init"));
+      assert.ok(diskText.includes("operator.test_event"));
+      assert.ok(diskText.includes("projector.test_err"));
+
+      // Verify syncState.audioEnded transitions via POST /api/sync
+      const holdSync = await httpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/sync",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          activeCueId: "tea_pause",
+          ceilingVideoId: "tea_pause",
+          audioEnded: true,
+          transition: { type: "AUDIO_ENDED_HOLD_VIDEO", cueId: "tea_pause" },
+          transitionSeq: 2,
+        }),
+      });
+      assert.equal(holdSync.statusCode, 200);
+      assert.equal(JSON.parse(holdSync.text).state.audioEnded, true);
+
+      const startSync = await httpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/sync",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          activeCueId: "gong",
+          ceilingVideoId: "gong",
+          audioEnded: false,
+          transition: { type: "START", cueId: "gong" },
+          transitionSeq: 3,
+        }),
+      });
+      assert.equal(startSync.statusCode, 200);
+      assert.equal(JSON.parse(startSync.text).state.audioEnded, false);
+    } finally {
+      await logApp.close();
+      await fsp.rm(tmpLogDir, { recursive: true, force: true });
     }
   });
 });

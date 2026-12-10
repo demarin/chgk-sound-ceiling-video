@@ -197,6 +197,11 @@ describe("Catalog (public/js/catalog.js)", () => {
       assert.equal(typeof cue.subtitle, "string");
       assert.ok(cue.durationSec > 0);
       assert.ok(Array.isArray(cue.beeps));
+      if (cue.id === "tea_pause" || cue.id === "music_pause") {
+        assert.equal(cue.holdVideoOnEnd, true, `${cue.id} must have holdVideoOnEnd=true`);
+      } else {
+        assert.equal(cue.holdVideoOnEnd, false, `${cue.id} must have holdVideoOnEnd=false`);
+      }
 
       assert.equal(ids.has(cue.id), false, `Duplicate cue id: ${cue.id}`);
       ids.add(cue.id);
@@ -410,6 +415,88 @@ describe("TransitionController (public/js/transition-controller.js)", () => {
     const mid = ctrl.setFadeDurationMs("1250");
     assert.equal(mid.fadeDurationMs, 1250);
   });
+
+  it("holds ceiling video after audio ends on tea_pause/music_pause and clears cleanly on click, crossfade, or stopAll()", () => {
+    const ctrl = new TransitionController({ fadeDurationMs: 700, nowFn: () => 5000 });
+    const emitted = [];
+    ctrl.subscribe((cmd, snap) => emitted.push({ cmd, snap }));
+
+    // 1. Start tea_pause -> audio ends -> AUDIO_ENDED_HOLD_VIDEO
+    ctrl.triggerCue("tea_pause");
+    assert.equal(ctrl.isAudioEnded(), false);
+
+    const holdCmd = ctrl.notifyTrackEnded("tea_pause");
+    assert.deepEqual(holdCmd, {
+      type: "AUDIO_ENDED_HOLD_VIDEO",
+      cueId: "tea_pause",
+      endedCueId: "tea_pause",
+      ceilingVideoId: "tea_pause",
+      fadeDurationMs: 700,
+      transitionSeq: 2,
+    });
+    assert.equal(ctrl.isAudioEnded(), true);
+    assert.deepEqual(ctrl.getSnapshot(), {
+      activeCueId: "tea_pause",
+      fadingOutCueIds: [],
+      ceilingVideoId: "tea_pause",
+      fadeDurationMs: 700,
+      startedAtMs: 5000,
+      transitionSeq: 2,
+    });
+    // Strict 6-key backwards compatibility of getSnapshot()
+    assert.deepEqual(Object.keys(ctrl.getSnapshot()).sort(), [
+      "activeCueId",
+      "ceilingVideoId",
+      "fadeDurationMs",
+      "fadingOutCueIds",
+      "startedAtMs",
+      "transitionSeq",
+    ]);
+
+    // Repeat notifyTrackEnded is idempotent and does not emit or bump transitionSeq
+    const emittedCountBefore = emitted.length;
+    const repeatHoldCmd = ctrl.notifyTrackEnded("tea_pause");
+    assert.equal(repeatHoldCmd.transitionSeq, 2);
+    assert.equal(emitted.length, emittedCountBefore);
+
+    // 2. Second click on tea_pause while in video-hold -> FADE_OUT_TO_IDLE with fadeOutCueId: null
+    const releaseCmd = ctrl.triggerCue("tea_pause");
+    assert.deepEqual(releaseCmd, {
+      type: "FADE_OUT_TO_IDLE",
+      cueId: null,
+      fadeOutCueId: null,
+      ceilingVideoId: "idle",
+      fadeDurationMs: 700,
+      transitionSeq: 3,
+    });
+    assert.equal(ctrl.isAudioEnded(), false);
+    assert.deepEqual(ctrl.getSnapshot().fadingOutCueIds, []);
+    assert.equal(ctrl.getSnapshot().ceilingVideoId, "idle");
+
+    // 3. Crossfade from video-hold (music_pause) to gong -> fadeOutCueId: null
+    ctrl.triggerCue("music_pause");
+    ctrl.notifyTrackEnded("music_pause");
+    assert.equal(ctrl.isAudioEnded(), true);
+    const crossCmd = ctrl.triggerCue("gong");
+    assert.equal(crossCmd.type, "CROSSFADE");
+    assert.equal(crossCmd.cueId, "gong");
+    assert.equal(crossCmd.fadeOutCueId, null);
+    assert.equal(crossCmd.ceilingVideoId, "gong");
+    assert.deepEqual(ctrl.getSnapshot().fadingOutCueIds, []);
+    assert.equal(ctrl.isAudioEnded(), false);
+
+    // 4. stopAll() from video-hold -> PANIC_FADE_ALL with fadeOutCueId: null
+    ctrl.triggerCue("tea_pause");
+    ctrl.notifyFadeCompleted("gong");
+    ctrl.notifyTrackEnded("tea_pause");
+    assert.equal(ctrl.isAudioEnded(), true);
+    const panicCmd = ctrl.stopAll();
+    assert.equal(panicCmd.type, "PANIC_FADE_ALL");
+    assert.equal(panicCmd.fadeOutCueId, null);
+    assert.deepEqual(panicCmd.fadingOutCueIds, []);
+    assert.equal(panicCmd.ceilingVideoId, "idle");
+    assert.equal(ctrl.isAudioEnded(), false);
+  });
 });
 
 describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
@@ -453,7 +540,13 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
     await fsp.writeFile(path.join(videoDir, "idle.mp4"), Buffer.from("IDLE-VIDEO-LOOP"));
     await fsp.writeFile(path.join(videoDir, "alt_idle.webm"), Buffer.from("ALT-IDLE-WEBM"));
 
-    app = createChgkServer({ rootDir: tmpRoot, publicDir, mediaDir, keepAliveMs: 5000 });
+    app = createChgkServer({
+      rootDir: tmpRoot,
+      publicDir,
+      mediaDir,
+      keepAliveMs: 5000,
+      enableFileLogging: false,
+    });
     await new Promise((resolve) => {
       app.server.listen(0, "127.0.0.1", () => {
         port = app.server.address().port;
@@ -476,6 +569,7 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
       publicDir: path.join(emptyRoot, "public"),
       mediaDir: path.join(emptyRoot, "missing-media"),
       keepAliveMs: 0,
+      enableFileLogging: false,
     });
     try {
       const catalog = await emptyApp.scanMediaCatalog();
@@ -779,7 +873,12 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
       expectedAudioCueIds,
     );
 
-    const repoApp = createChgkServer({ rootDir: repoRoot, mediaDir: repoMediaDir, keepAliveMs: 0 });
+    const repoApp = createChgkServer({
+      rootDir: repoRoot,
+      mediaDir: repoMediaDir,
+      keepAliveMs: 0,
+      enableFileLogging: false,
+    });
     try {
       const catalog = await repoApp.scanMediaCatalog();
       assert.equal(catalog.counts.totalCues, 23);
@@ -835,7 +934,12 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
       await fsp.writeFile(path.join(tmpVideoDir, `${clipId}.mp4`), payload);
     }
 
-    const suiteApp = createChgkServer({ rootDir: tmpDir, mediaDir: tmpMediaDir, keepAliveMs: 0 });
+    const suiteApp = createChgkServer({
+      rootDir: tmpDir,
+      mediaDir: tmpMediaDir,
+      keepAliveMs: 0,
+      enableFileLogging: false,
+    });
     try {
       await new Promise((resolve) => suiteApp.server.listen(0, "127.0.0.1", resolve));
       const address = suiteApp.server.address();
