@@ -730,21 +730,53 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
     }
   });
 
-  it("wires repository media/manifest.json with 17 valid cues and resolves any present audio files", async () => {
+  it("wires repository media/manifest.json with idleVideo, all 23 cue videos, and 17 mapped audio tracks", async () => {
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const repoMediaDir = path.join(repoRoot, "media");
     const manifestRaw = await fsp.readFile(path.join(repoMediaDir, "manifest.json"), "utf8");
     const manifest = JSON.parse(manifestRaw);
 
+    assert.equal(manifest.idleVideo, "idle.mp4");
     assert.equal(typeof manifest.cues, "object");
     assert.notEqual(manifest.cues, null);
+
     const manifestEntries = Object.entries(manifest.cues);
-    assert.equal(manifestEntries.length, 17);
+    assert.equal(manifestEntries.length, CUES.length);
+
+    for (const cue of CUES) {
+      assert.equal(Object.hasOwn(manifest.cues, cue.id), true, `Missing cue ID in manifest.json: ${cue.id}`);
+      assert.equal(manifest.cues[cue.id].video, `${cue.id}.mp4`);
+    }
+
     for (const [cueId] of manifestEntries) {
       assert.equal(CUE_BY_ID.has(cueId), true, `Unknown cue ID in manifest.json: ${cueId}`);
     }
-    assert.equal(CUE_BY_ID.has("correct_4"), true);
-    assert.equal(Object.hasOwn(manifest.cues, "correct_4"), true);
+
+    const expectedAudioCueIds = new Set([
+      "zarathustra",
+      "volchok",
+      "gong",
+      "minute_60",
+      "blitz_20",
+      "black_box",
+      "tea_pause",
+      "correct_1",
+      "correct_2",
+      "correct_3",
+      "correct_4",
+      "wrong_1",
+      "wrong_2",
+      "wrong_3",
+      "win_znatoki",
+      "win_viewers",
+      "crystal_owl",
+    ]);
+    const audioMappedEntries = manifestEntries.filter(([, entry]) => typeof entry.audio === "string" && entry.audio.length > 0);
+    assert.equal(audioMappedEntries.length, 17);
+    assert.deepEqual(
+      new Set(audioMappedEntries.map(([cueId]) => cueId)),
+      expectedAudioCueIds,
+    );
 
     const repoApp = createChgkServer({ rootDir: repoRoot, mediaDir: repoMediaDir, keepAliveMs: 0 });
     try {
@@ -753,20 +785,96 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
 
       let audioFiles = new Set();
       try {
-        const entries = await fsp.readdir(path.join(repoMediaDir, "audio"));
-        audioFiles = new Set(entries);
+        audioFiles = new Set(await fsp.readdir(path.join(repoMediaDir, "audio")));
       } catch {
         audioFiles = new Set();
       }
 
+      let videoFiles = new Set();
+      try {
+        videoFiles = new Set(await fsp.readdir(path.join(repoMediaDir, "video")));
+      } catch {
+        videoFiles = new Set();
+      }
+
+      if (videoFiles.has("idle.mp4")) {
+        assert.equal(catalog.idleVideoFile, "idle.mp4");
+        assert.equal(catalog.idleVideoUrl, "/media/video/idle.mp4");
+      }
+
       for (const [cueId, entry] of manifestEntries) {
-        if (audioFiles.has(entry.audio)) {
+        if (typeof entry.audio === "string" && audioFiles.has(entry.audio)) {
           assert.equal(catalog.cues[cueId].audioFile, entry.audio);
           assert.equal(catalog.cues[cueId].audioUrl, `/media/audio/${encodeURIComponent(entry.audio)}`);
+        }
+        if (typeof entry.video === "string" && videoFiles.has(entry.video)) {
+          assert.equal(catalog.cues[cueId].videoFile, entry.video);
+          assert.equal(catalog.cues[cueId].videoUrl, `/media/video/${encodeURIComponent(entry.video)}`);
         }
       }
     } finally {
       await repoApp.close();
+    }
+  });
+
+  it("resolves all 24 manifest-bound ceiling videos via /api/media and streams MP4 with HTTP 206 Range", async () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "chgk-video-suite-"));
+    const tmpMediaDir = path.join(tmpDir, "media");
+    const tmpVideoDir = path.join(tmpMediaDir, "video");
+    await fsp.mkdir(tmpVideoDir, { recursive: true });
+    await fsp.copyFile(path.join(repoRoot, "media", "manifest.json"), path.join(tmpMediaDir, "manifest.json"));
+
+    const payloads = new Map();
+    const clipIds = ["idle", ...CUES.map((cue) => cue.id)];
+    for (const clipId of clipIds) {
+      const payload = Buffer.alloc(64, 0x20);
+      Buffer.from(`0000ftypisom:${clipId}`, "utf8").copy(payload, 0);
+      payloads.set(clipId, payload);
+      await fsp.writeFile(path.join(tmpVideoDir, `${clipId}.mp4`), payload);
+    }
+
+    const suiteApp = createChgkServer({ rootDir: tmpDir, mediaDir: tmpMediaDir, keepAliveMs: 0 });
+    try {
+      await new Promise((resolve) => suiteApp.server.listen(0, "127.0.0.1", resolve));
+      const address = suiteApp.server.address();
+      assert.ok(address && typeof address === "object");
+
+      const mediaRes = await rawHttpRequest({ port: address.port, reqPath: "/api/media" });
+      assert.equal(mediaRes.statusCode, 200);
+      const data = JSON.parse(mediaRes.body.toString("utf8"));
+
+      assert.equal(data.idleVideoUrl, "/media/video/idle.mp4");
+      assert.equal(data.idleVideoFile, "idle.mp4");
+      assert.equal(data.counts.hasIdleVideo, true);
+      assert.equal(data.counts.videoFound, 23);
+      assert.equal(data.counts.totalCues, 23);
+
+      for (const cue of CUES) {
+        assert.equal(data.cues[cue.id].videoUrl, `/media/video/${cue.id}.mp4`);
+        assert.equal(data.cues[cue.id].videoFile, `${cue.id}.mp4`);
+      }
+
+      for (const [clipId, reqPath] of [
+        ["idle", "/media/video/idle.mp4"],
+        ["minute_60", "/media/video/minute_60.mp4"],
+      ]) {
+        const expectedPayload = payloads.get(clipId);
+        const rangeRes = await rawHttpRequest({
+          port: address.port,
+          reqPath,
+          headers: { Range: "bytes=0-15" },
+        });
+        assert.equal(rangeRes.statusCode, 206);
+        assert.equal(rangeRes.headers["content-type"], "video/mp4");
+        assert.equal(rangeRes.headers["accept-ranges"], "bytes");
+        assert.equal(rangeRes.headers["content-range"], `bytes 0-15/${expectedPayload.length}`);
+        assert.equal(rangeRes.headers["content-length"], "16");
+        assert.equal(Buffer.compare(rangeRes.body, expectedPayload.subarray(0, 16)), 0);
+      }
+    } finally {
+      await suiteApp.close();
+      await fsp.rm(tmpDir, { recursive: true, force: true });
     }
   });
 });
