@@ -1,6 +1,7 @@
 node_modules/
 .quartet_pipeline_status.json
 .quartet_pipeline.log
+.cascade_state.json
 *.log
 .DS_Store
 Thumbs.db
