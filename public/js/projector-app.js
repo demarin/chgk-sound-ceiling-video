@@ -22,6 +22,71 @@ function postProjectorLog(event, data = {}, level = "info") {
   }
 }
 
+export function createProjectorCloseHandler({
+  doc = typeof document !== "undefined" ? document : null,
+  win = typeof window !== "undefined" ? window : null,
+  fetchFn = typeof globalThis.fetch === "function" ? (...args) => globalThis.fetch(...args) : null,
+  channel = null,
+  logFn = postProjectorLog,
+  closeTimeoutMs = 400,
+} = {}) {
+  let closingInProgress = false;
+
+  return async function closeProjectorWindow(reason = "user") {
+    if (closingInProgress) {
+      return;
+    }
+    closingInProgress = true;
+    try {
+      logFn("projector.window_close", { reason });
+      try {
+        channel?.postMessage({ type: "PROJECTOR_CLOSED", reason });
+      } catch {
+        // Ignore closed BroadcastChannel
+      }
+      if (doc?.fullscreenElement && typeof doc.exitFullscreen === "function") {
+        try {
+          await doc.exitFullscreen();
+        } catch {
+          // Ignore fullscreen exit rejection
+        }
+      }
+      if (typeof fetchFn === "function") {
+        let timeoutId = null;
+        try {
+          const closeRequest = Promise.resolve()
+            .then(() =>
+              fetchFn("/api/projector/close", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: "{}",
+                keepalive: true,
+              }),
+            )
+            .catch(() => {});
+          const timeoutPromise = new Promise((resolve) => {
+            timeoutId = setTimeout(resolve, closeTimeoutMs);
+          });
+          await Promise.race([closeRequest, timeoutPromise]);
+        } catch {
+          // Ignore network error during close
+        } finally {
+          if (timeoutId !== null) {
+            clearTimeout(timeoutId);
+          }
+        }
+      }
+      try {
+        win?.close();
+      } catch {
+        // Ignore window.close restriction
+      }
+    } finally {
+      closingInProgress = false;
+    }
+  };
+}
+
 function initProjectorApp() {
   const stageEl = document.getElementById("projector-stage");
   const hudEl = document.getElementById("projector-hud");
@@ -250,41 +315,12 @@ function initProjectorApp() {
     }
   }
 
-  let closingInProgress = false;
-  async function closeProjectorWindow(reason = "user") {
-    if (closingInProgress) {
-      return;
-    }
-    closingInProgress = true;
-    postProjectorLog("projector.window_close", { reason });
-    try {
-      channel?.postMessage({ type: "PROJECTOR_CLOSED", reason });
-    } catch {
-      // Ignore closed BroadcastChannel
-    }
-    try {
-      await fetch("/api/projector/close", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: "{}",
-        keepalive: true,
-      }).catch(() => {});
-    } catch {
-      // Ignore network error during close
-    }
-    if (document.fullscreenElement) {
-      try {
-        await document.exitFullscreen();
-      } catch {
-        // Ignore fullscreen exit rejection
-      }
-    }
-    try {
-      window.close();
-    } catch {
-      // Ignore window.close restriction
-    }
-  }
+  const closeProjectorWindow = createProjectorCloseHandler({
+    doc: document,
+    win: window,
+    channel,
+    logFn: postProjectorLog,
+  });
 
   btnFullscreen?.addEventListener("click", (e) => {
     e.stopPropagation();

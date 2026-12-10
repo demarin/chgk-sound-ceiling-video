@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { CUE_BY_ID } from "../public/js/catalog.js";
 import { SYNTH_PRESETS, ChgkAudioEngine } from "../public/js/audio-engine.js";
 import { ScreenTargetController } from "../public/js/operator-app.js";
+import { createProjectorCloseHandler } from "../public/js/projector-app.js";
 import {
   createChgkServer,
   buildKioskArgs,
@@ -873,7 +874,21 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
     assert.equal(parsedMirror.length, 2);
     assert.equal(parsedMirror[0].isMirrored, false);
     assert.equal(parsedMirror[1].isMirrored, true);
-    assert.match(parsedMirror[1].label, /Зеркало основного/);
+    assert.equal(parsedMirror[1].label, "HDMI-1 (1920×1080, Зеркало основного!)");
+
+    // Idempotence: repeated annotateMirroredDisplays calls must not double-annotate labels
+    const reannotatedMirror = annotateMirroredDisplays(parsedMirror);
+    assert.equal(reannotatedMirror[1].label, "HDMI-1 (1920×1080, Зеркало основного!)");
+    assert.equal(reannotatedMirror[1].label.includes("[Зеркало основного]"), false);
+
+    const customMirrored = [
+      { id: "eDP-1", label: "Built-in", isPrimary: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 } },
+      { id: "HDMI-1", label: "Projector", isPrimary: false, bounds: { x: 0, y: 0, width: 1920, height: 1080 } },
+    ];
+    const customPass1 = annotateMirroredDisplays(customMirrored);
+    const customPass2 = annotateMirroredDisplays(customPass1);
+    assert.equal(customPass1[1].label, "Projector [Зеркало основного]");
+    assert.equal(customPass2[1].label, "Projector [Зеркало основного]");
 
     const launched = [];
     let currentDisplays = parsedMirror;
@@ -897,6 +912,34 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
     });
 
     try {
+      // GET /api/displays must return single non-duplicated mirror label
+      const displaysRes = await httpRequest({
+        port,
+        method: "GET",
+        reqPath: "/api/displays",
+      });
+      assert.equal(displaysRes.statusCode, 200);
+      const displaysJson = JSON.parse(displaysRes.text);
+      assert.equal(displaysJson.displays.length, 2);
+      assert.equal(displaysJson.displays[1].isMirrored, true);
+      assert.equal(displaysJson.displays[1].label, "HDMI-1 (1920×1080, Зеркало основного!)");
+      assert.equal(displaysJson.displays[1].label.includes("[Зеркало основного]"), false);
+
+      // Launch without explicit displayId on mirrored setup -> safe windowed mode with Mirror warning
+      const defaultMirrorLaunch = await httpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/projector/launch",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      assert.equal(defaultMirrorLaunch.statusCode, 200);
+      const defaultMirrorJson = JSON.parse(defaultMirrorLaunch.text);
+      assert.equal(defaultMirrorJson.ok, true);
+      assert.equal(defaultMirrorJson.fullscreen, false);
+      assert.ok(defaultMirrorJson.warning && defaultMirrorJson.warning.includes("Mirror"));
+      assert.equal(launched.length, 1);
+
       // Launch on mirrored HDMI-1 -> must NOT use --start-fullscreen, centered 72% window
       const mirrorLaunch = await httpRequest({
         port,
@@ -910,10 +953,10 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
       assert.equal(mirrorJson.ok, true);
       assert.equal(mirrorJson.fullscreen, false);
       assert.ok(mirrorJson.warning && mirrorJson.warning.includes("Mirror"));
-      assert.equal(launched.length, 1);
-      assert.equal(launched[0].args.includes("--start-fullscreen"), false);
-      assert.equal(launched[0].bounds.width, Math.round(1920 * 0.72));
-      assert.equal(launched[0].bounds.height, Math.round(1080 * 0.72));
+      assert.equal(launched.length, 2);
+      assert.equal(launched[1].args.includes("--start-fullscreen"), false);
+      assert.equal(launched[1].bounds.width, Math.round(1920 * 0.72));
+      assert.equal(launched[1].bounds.height, Math.round(1080 * 0.72));
 
       // Disconnect HDMI-1 -> launching HDMI-1 returns DISPLAY_NOT_FOUND without launching on primary
       currentDisplays = [parsedMirror[0]];
@@ -928,12 +971,75 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
       const missingJson = JSON.parse(missingRes.text);
       assert.equal(missingJson.ok, false);
       assert.equal(missingJson.error, "DISPLAY_NOT_FOUND");
-      assert.equal(launched.length, 1);
+      assert.equal(launched.length, 2);
     } finally {
       await mirrorApp.close();
     }
 
     assert.deepEqual(annotateMirroredDisplays([]), []);
+  });
+
+  it("exits fullscreen before network I/O, bounds stalled close fetch, and resets closingInProgress when window.close() is blocked", async () => {
+    const events = [];
+    let fullscreenElement = { id: "projector-stage" };
+    let closeCalls = 0;
+
+    const fakeDoc = {
+      get fullscreenElement() {
+        return fullscreenElement;
+      },
+      async exitFullscreen() {
+        events.push("exitFullscreen");
+        fullscreenElement = null;
+      },
+    };
+    const fakeWin = {
+      close() {
+        closeCalls += 1;
+        events.push(`window.close:${closeCalls}`);
+      },
+    };
+    const postedMessages = [];
+    const fakeChannel = {
+      postMessage(msg) {
+        postedMessages.push(msg);
+      },
+    };
+
+    // Simulate a stalled/unreachable server (fetch never settles)
+    const stalledFetch = (url, opts) => {
+      events.push(`fetch:${url}:${Boolean(opts?.keepalive)}`);
+      return new Promise(() => {});
+    };
+
+    const closeProjectorWindow = createProjectorCloseHandler({
+      doc: fakeDoc,
+      win: fakeWin,
+      fetchFn: stalledFetch,
+      channel: fakeChannel,
+      logFn: () => {},
+      closeTimeoutMs: 40,
+    });
+
+    const t0 = Date.now();
+    await closeProjectorWindow("escape-key");
+    const elapsedMs = Date.now() - t0;
+
+    assert.equal(fullscreenElement, null);
+    assert.ok(elapsedMs < 500, `Expected bounded close wait, got ${elapsedMs}ms`);
+    assert.deepEqual(events.slice(0, 3), [
+      "exitFullscreen",
+      "fetch:/api/projector/close:true",
+      "window.close:1",
+    ]);
+    assert.deepEqual(postedMessages[0], { type: "PROJECTOR_CLOSED", reason: "escape-key" });
+
+    // Because window.close() was blocked (tab remained open), a second click/Escape must NOT deadlock
+    fullscreenElement = { id: "projector-stage" };
+    await closeProjectorWindow("hud-button");
+    assert.equal(closeCalls, 2);
+    assert.equal(fullscreenElement, null);
+    assert.deepEqual(postedMessages[1], { type: "PROJECTOR_CLOSED", reason: "hud-button" });
   });
 
   it("returns fallbackToBrowser: true on non-Windows hosts without custom launcher and drives ScreenTargetController fallback", async () => {

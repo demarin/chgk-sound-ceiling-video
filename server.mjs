@@ -386,7 +386,7 @@ export function annotateMirroredDisplays(displays) {
         d.bounds?.y === primary.bounds?.y,
     );
     let label = typeof d.label === "string" ? d.label : "";
-    if (isMirrored) {
+    if (isMirrored && !label.includes("Зеркало основного")) {
       if (label.includes(", Внешний)")) {
         label = label.replace(", Внешний)", ", Зеркало основного!)");
       } else {
@@ -1631,6 +1631,7 @@ export function createChgkServer({
 
     let targetBounds;
     let targetDisplayId;
+    let resolvedDisplay = matchedDisplay;
 
     if (matchedDisplay) {
       targetBounds = { ...matchedDisplay.bounds };
@@ -1665,6 +1666,7 @@ export function createChgkServer({
         displays.find((d) => !d.isPrimary) ??
         displays[0] ??
         null;
+      resolvedDisplay = defaultDisplay;
       if (defaultDisplay) {
         targetBounds = { ...defaultDisplay.bounds };
         targetDisplayId = defaultDisplay.id;
@@ -1676,9 +1678,9 @@ export function createChgkServer({
 
     const primaryDisplay = displays.find((d) => d.isPrimary) ?? null;
     const isOverlappingPrimary = Boolean(
-      matchedDisplay?.isPrimary ||
-        matchedDisplay?.isMirrored ||
-        (!matchedDisplay &&
+      resolvedDisplay?.isPrimary ||
+        resolvedDisplay?.isMirrored ||
+        (!resolvedDisplay &&
           !hasValidBodyBounds &&
           !displays.some((d) => !d.isPrimary && !d.isMirrored)) ||
         (primaryDisplay &&
@@ -1703,7 +1705,7 @@ export function createChgkServer({
 
     let warning = null;
     if (!shouldFullscreen) {
-      warning = matchedDisplay?.isMirrored
+      warning = resolvedDisplay?.isMirrored
         ? "Включён режим дублирования (Mirror): проектор открыт в окне, чтобы не перекрыть пульт. Переключите мониторы в режим «Расширить» (Extend)."
         : "Выбран основной экран пульта: проектор открыт в безопасном окне (Esc — закрыть), чтобы не перекрывать управление.";
     }
