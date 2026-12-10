@@ -1,0 +1,13 @@
+{
+  "name": "chgk-show-control",
+  "version": "0.1.0",
+  "description": "Пульт звукового и проекционного видеосопровождения телеигры «Что? Где? Когда?»",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
