@@ -2,14 +2,17 @@ import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import fsp from "node:fs/promises";
+import net from "node:net";
+import { execFile, spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { CUE_BY_ID } from "../public/js/catalog.js";
 import { SYNTH_PRESETS, ChgkAudioEngine } from "../public/js/audio-engine.js";
 import { ScreenTargetController } from "../public/js/operator-app.js";
-import { createChgkServer, buildKioskArgs } from "../server.mjs";
+import { createChgkServer, buildKioskArgs, parseLinuxXrandrDisplays } from "../server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -826,6 +829,7 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
     const app = createChgkServer({
       rootDir: ROOT_DIR,
       keepAliveMs: 0,
+      allowNativeDetection: false,
       displayDetector: async () => ({
         platform: "linux",
         nativeKioskSupported: false,
@@ -862,6 +866,43 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
       assert.equal(launchJson.fallbackToBrowser, true);
     } finally {
       await app.close();
+    }
+
+    const appNoDetector = createChgkServer({
+      rootDir: ROOT_DIR,
+      keepAliveMs: 0,
+      allowNativeDetection: false,
+    });
+
+    let port2;
+    await new Promise((resolve) => {
+      appNoDetector.server.listen(0, "127.0.0.1", () => {
+        port2 = appNoDetector.server.address().port;
+        resolve();
+      });
+    });
+
+    try {
+      const dispRes2 = await httpRequest({ port: port2, reqPath: "/api/displays" });
+      assert.equal(dispRes2.statusCode, 200);
+      const dispJson2 = JSON.parse(dispRes2.text);
+      assert.equal(dispJson2.nativeKioskSupported, false);
+      assert.equal(dispJson2.browserExecutableFound, false);
+      assert.deepEqual(dispJson2.displays, []);
+
+      const launchRes2 = await httpRequest({
+        port: port2,
+        method: "POST",
+        reqPath: "/api/projector/launch",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(launchRes2.statusCode, 200);
+      const launchJson2 = JSON.parse(launchRes2.text);
+      assert.equal(launchJson2.ok, false);
+      assert.equal(launchJson2.fallbackToBrowser, true);
+    } finally {
+      await appNoDetector.close();
     }
 
     // Exercise ScreenTargetController with browser fallback + getScreenDetails + requestFullscreen
@@ -1237,5 +1278,142 @@ describe("Stage 03 — Static Assets, Transparent OBS CSS & DOM/UI Contracts", (
     assert.ok(operatorJsRes.text.includes('"/api/projector/close"'));
     assert.ok(operatorJsRes.text.includes('"/api/network"'));
     assert.ok(operatorJsRes.text.includes("/ws?role=operator"));
+  });
+});
+
+describe("Linux xrandr display detection and start-linux.sh launcher", () => {
+  const launcherPath = path.join(ROOT_DIR, "start-linux.sh");
+
+  it("parseLinuxXrandrDisplays() parses multi-monitor xrandr output and skips disconnected/no-geometry outputs", () => {
+    const sampleStdout = [
+      "Screen 0: minimum 320 x 200, current 3840 x 1080, maximum 16384 x 16384",
+      "eDP-1 connected primary 1920x1080+0+0 (normal left inverted right x axis y axis) 344mm x 193mm",
+      "   1920x1080     60.00*+  59.97",
+      "   1280x720      60.00",
+      "HDMI-1 connected 1920x1080+1920+0 (normal left inverted right x axis y axis) 527mm x 296mm",
+      "   1920x1080     60.00*+  50.00",
+      "DP-1 disconnected (normal left inverted right x axis y axis)",
+      "DP-2 connected (normal left inverted right x axis y axis)",
+    ].join("\n");
+
+    const parsed = parseLinuxXrandrDisplays(sampleStdout);
+    assert.equal(parsed.length, 2);
+    assert.deepEqual(parsed[0], {
+      id: "eDP-1",
+      label: "eDP-1 (1920\u00d71080, Основной)",
+      isPrimary: true,
+      bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      source: "linux-xrandr",
+    });
+    assert.deepEqual(parsed[1], {
+      id: "HDMI-1",
+      label: "HDMI-1 (1920\u00d71080, Внешний)",
+      isPrimary: false,
+      bounds: { x: 1920, y: 0, width: 1920, height: 1080 },
+      source: "linux-xrandr",
+    });
+
+    assert.deepEqual(parseLinuxXrandrDisplays(""), []);
+    assert.deepEqual(parseLinuxXrandrDisplays(null), []);
+    assert.deepEqual(parseLinuxXrandrDisplays(undefined), []);
+  });
+
+  it("start-linux.sh has executable permissions, valid bash syntax, and prints --help usage", async () => {
+    const stat = fs.statSync(launcherPath);
+    assert.ok((stat.mode & 0o111) !== 0, "start-linux.sh must be executable");
+
+    await new Promise((resolve, reject) => {
+      execFile("bash", ["-n", launcherPath], (err, stdout, stderr) => {
+        if (err) {
+          reject(new Error(`bash -n failed: ${stderr || err.message}`));
+          return;
+        }
+        resolve();
+      });
+    });
+
+    const helpOut = await new Promise((resolve, reject) => {
+      execFile(launcherPath, ["--help"], (err, stdout, stderr) => {
+        if (err) {
+          reject(new Error(`--help failed: ${stderr || err.message}`));
+          return;
+        }
+        resolve(stdout);
+      });
+    });
+    assert.ok(helpOut.includes("--port"));
+    assert.ok(helpOut.includes("--host"));
+    assert.ok(helpOut.includes("--no-browser"));
+  });
+
+  it("start-linux.sh --no-browser boots server on free port and shuts down cleanly on SIGTERM", async () => {
+    const freePort = await new Promise((resolve, reject) => {
+      const srv = net.createServer();
+      srv.on("error", reject);
+      srv.listen(0, "127.0.0.1", () => {
+        const addr = srv.address();
+        const allocated = addr.port;
+        srv.close((err) => (err ? reject(err) : resolve(allocated)));
+      });
+    });
+
+    const child = spawn(
+      launcherPath,
+      ["--no-browser", "--port", String(freePort), "--host", "127.0.0.1"],
+      {
+        cwd: ROOT_DIR,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+
+    const exitPromise = new Promise((resolve) => {
+      child.once("exit", (code, signal) => resolve({ code, signal }));
+    });
+
+    let stderrLog = "";
+    child.stderr.on("data", (chunk) => {
+      stderrLog += chunk.toString("utf8");
+    });
+
+    try {
+      const deadline = Date.now() + 5000;
+      let netRes = null;
+      while (Date.now() < deadline) {
+        if (child.exitCode !== null) {
+          throw new Error(`start-linux.sh exited early (${child.exitCode}): ${stderrLog}`);
+        }
+        try {
+          const res = await httpRequest({ port: freePort, reqPath: "/api/network" });
+          if (res.statusCode === 200) {
+            netRes = res;
+            break;
+          }
+        } catch {
+          // Server still starting
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+
+      assert.ok(netRes, `Timed out waiting for /api/network on port ${freePort}. stderr: ${stderrLog}`);
+      const netJson = JSON.parse(netRes.text);
+      assert.equal(netJson.port, freePort);
+
+      child.kill("SIGTERM");
+      const exitInfo = await Promise.race([
+        exitPromise,
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("Timed out waiting for SIGTERM exit")), 5000),
+        ),
+      ]);
+      assert.ok(
+        exitInfo.code === 0 || exitInfo.signal === "SIGTERM",
+        `Expected clean exit on SIGTERM, got code=${exitInfo.code}, signal=${exitInfo.signal}`,
+      );
+    } finally {
+      if (child.exitCode === null) {
+        child.kill("SIGKILL");
+        await exitPromise;
+      }
+    }
   });
 });

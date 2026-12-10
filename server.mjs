@@ -367,6 +367,96 @@ function detectWindowsDisplaysDefault() {
   });
 }
 
+const XRANDR_CONNECTED_RE =
+  /^(\S+)\s+connected\s+(?:(primary)\s+)?(\d+)x(\d+)([+-]\d+)([+-]\d+)\b/;
+
+export function parseLinuxXrandrDisplays(xrandrStdout) {
+  if (typeof xrandrStdout !== "string" || xrandrStdout.length === 0) {
+    return [];
+  }
+  const displays = [];
+  for (const line of xrandrStdout.split(/\r?\n/)) {
+    const match = XRANDR_CONNECTED_RE.exec(line);
+    if (!match) {
+      continue;
+    }
+    const name = match[1];
+    const isPrimary = match[2] === "primary";
+    const width = Number(match[3]);
+    const height = Number(match[4]);
+    const x = Number(match[5]);
+    const y = Number(match[6]);
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+      continue;
+    }
+    displays.push({
+      id: name,
+      label: `${name} (${width}\u00d7${height}${isPrimary ? ", Основной" : ", Внешний"})`,
+      isPrimary,
+      bounds: { x, y, width, height },
+      source: "linux-xrandr",
+    });
+  }
+  return displays;
+}
+
+function findLinuxBrowserExecutable() {
+  if (process.platform !== "linux") {
+    return null;
+  }
+  if (!(process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
+    return null;
+  }
+  const browsers = [
+    "google-chrome-stable",
+    "google-chrome",
+    "chromium",
+    "chromium-browser",
+    "brave-browser",
+    "microsoft-edge",
+  ];
+  const pathDirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  for (const binName of browsers) {
+    for (const dir of pathDirs) {
+      const candidate = path.join(dir, binName);
+      try {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        if (fs.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      } catch {
+        // Ignore missing or non-executable candidates
+      }
+    }
+  }
+  return null;
+}
+
+function findNativeBrowserExecutable() {
+  if (process.platform === "win32") {
+    return findWindowsBrowserExecutable();
+  }
+  if (process.platform === "linux") {
+    return findLinuxBrowserExecutable();
+  }
+  return null;
+}
+
+function detectLinuxDisplaysDefault() {
+  if (process.platform !== "linux" || !(process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
+    return Promise.resolve([]);
+  }
+  return new Promise((resolve) => {
+    execFile("xrandr", ["--query"], { timeout: 2500 }, (err, stdout) => {
+      if (err || !stdout) {
+        resolve([]);
+        return;
+      }
+      resolve(parseLinuxXrandrDisplays(stdout));
+    });
+  });
+}
+
 function normalizeDisplay(raw, index) {
   const item = isPlainObject(raw) ? raw : {};
   const boundsRaw = isPlainObject(item.bounds)
@@ -440,6 +530,7 @@ export function createChgkServer({
   keepAliveMs = 15000,
   displayDetector,
   kioskLauncher,
+  allowNativeDetection = true,
 } = {}) {
   const resolvedRootDir = path.resolve(rootDir);
   const resolvedPublicDir = path.resolve(publicDir ?? path.join(resolvedRootDir, "public"));
@@ -788,19 +879,14 @@ export function createChgkServer({
   async function detectDisplaysPayload() {
     const hasCustomDetector = typeof displayDetector === "function";
     const hasCustomLauncher = typeof kioskLauncher === "function";
+    const nativeBrowserFound = allowNativeDetection ? Boolean(findNativeBrowserExecutable()) : false;
 
     if (hasCustomDetector) {
       const detected = await displayDetector();
       if (Array.isArray(detected)) {
         const displays = detected.map((item, idx) => normalizeDisplay(item, idx));
-        const browserExecutableFound = hasCustomLauncher
-          ? true
-          : process.platform === "win32"
-            ? Boolean(findWindowsBrowserExecutable())
-            : false;
-        const nativeKioskSupported = hasCustomLauncher
-          ? true
-          : process.platform === "win32" && browserExecutableFound;
+        const browserExecutableFound = hasCustomLauncher ? true : nativeBrowserFound;
+        const nativeKioskSupported = hasCustomLauncher ? true : browserExecutableFound;
         return {
           platform: process.platform,
           nativeKioskSupported,
@@ -818,15 +904,13 @@ export function createChgkServer({
             ? detected.browserExecutableFound
             : hasCustomLauncher
               ? true
-              : platform === "win32"
-                ? Boolean(findWindowsBrowserExecutable())
-                : false;
+              : nativeBrowserFound;
         const nativeKioskSupported =
           typeof detected.nativeKioskSupported === "boolean"
             ? detected.nativeKioskSupported
             : hasCustomLauncher
               ? true
-              : platform === "win32" && browserExecutableFound;
+              : browserExecutableFound;
         return {
           platform,
           nativeKioskSupported,
@@ -837,14 +921,35 @@ export function createChgkServer({
       }
     }
 
+    if (!allowNativeDetection) {
+      return {
+        platform: process.platform,
+        nativeKioskSupported: hasCustomLauncher,
+        browserExecutableFound: hasCustomLauncher,
+        displays: [],
+        kioskState: getKioskState(),
+      };
+    }
+
     if (process.platform === "win32") {
       const rawDisplays = await detectWindowsDisplaysDefault();
       const displays = rawDisplays.map((item, idx) => normalizeDisplay(item, idx));
-      const browserExecutableFound = Boolean(findWindowsBrowserExecutable());
       return {
         platform: process.platform,
-        nativeKioskSupported: hasCustomLauncher || browserExecutableFound,
-        browserExecutableFound,
+        nativeKioskSupported: hasCustomLauncher || nativeBrowserFound,
+        browserExecutableFound: nativeBrowserFound,
+        displays,
+        kioskState: getKioskState(),
+      };
+    }
+
+    if (process.platform === "linux") {
+      const rawDisplays = await detectLinuxDisplaysDefault();
+      const displays = rawDisplays.map((item, idx) => normalizeDisplay(item, idx));
+      return {
+        platform: process.platform,
+        nativeKioskSupported: hasCustomLauncher || nativeBrowserFound,
+        browserExecutableFound: nativeBrowserFound,
         displays,
         kioskState: getKioskState(),
       };
@@ -1217,7 +1322,7 @@ export function createChgkServer({
     }
 
     const hasCustomLauncher = typeof kioskLauncher === "function";
-    const browserExe = process.platform === "win32" ? findWindowsBrowserExecutable() : null;
+    const browserExe = allowNativeDetection ? findNativeBrowserExecutable() : null;
     const displayInfo = await detectDisplaysPayload();
 
     if (!displayInfo.nativeKioskSupported || (!hasCustomLauncher && !browserExe)) {
@@ -1225,9 +1330,9 @@ export function createChgkServer({
         ok: false,
         fallbackToBrowser: true,
         reason:
-          process.platform !== "win32"
-            ? "Native --app --kiosk launcher is supported on Windows; using browser popup fallback."
-            : "Chrome or Edge executable was not found; using browser popup fallback.",
+          process.platform !== "win32" && process.platform !== "linux"
+            ? "Native --app --kiosk launcher is supported on Windows and Linux desktop; using browser popup fallback."
+            : "Chrome, Chromium, or Edge executable (or desktop session) was not found; using browser popup fallback.",
       });
       return;
     }
