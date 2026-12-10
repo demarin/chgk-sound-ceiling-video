@@ -2,6 +2,13 @@ node_modules/
 .quartet_pipeline_status.json
 .quartet_pipeline.log
 .cascade_state.json
+media/audio/*.mp3
+media/audio/*.wav
+media/audio/*.ogg
+media/video/*.mp4
+media/video/*.webm
+media/candidates/
 *.log
 .DS_Store
 Thumbs.db
+
