@@ -4,6 +4,7 @@ import http from "node:http";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { fileURLToPath } from "node:url";
 
 import {
   CATEGORIES,
@@ -162,9 +163,9 @@ describe("Catalog (public/js/catalog.js)", () => {
     });
   });
 
-  it("exports 22 frozen cues with unique IDs, unique hotkeys, valid presets, and exact timer beeps", () => {
+  it("exports 23 frozen cues with unique IDs, unique hotkeys, valid presets, and exact timer beeps", () => {
     assert.equal(Object.isFrozen(CUES), true);
-    assert.equal(CUES.length, 22);
+    assert.equal(CUES.length, 23);
 
     const allowedVariants = new Set(["default", "timer", "correct", "wrong", "gold", "special"]);
     const allowedVisualPresets = new Set([
@@ -226,8 +227,13 @@ describe("Catalog (public/js/catalog.js)", () => {
   });
 
   it("provides accurate lookup via CUE_BY_ID, getCueById, and getCuesByCategory", () => {
-    assert.equal(CUE_BY_ID.size, 22);
+    assert.equal(CUE_BY_ID.size, 23);
     assert.equal(getCueById("volchok")?.hotkey, "KeyV");
+    assert.equal(getCueById("correct_4")?.hotkey, "Digit4");
+    assert.equal(getCueById("correct_4")?.category, "answers");
+    assert.equal(getCueById("wrong_1")?.hotkey, "Digit5");
+    assert.equal(getCueById("wrong_2")?.hotkey, "Digit6");
+    assert.equal(getCueById("wrong_3")?.hotkey, "Digit7");
     assert.equal(getCueById("credits_macabre")?.category, "finale");
     assert.equal(getCueById("nonexistent"), null);
     assert.equal(CUE_BY_ID.has("sector_zero"), false);
@@ -239,11 +245,11 @@ describe("Catalog (public/js/catalog.js)", () => {
     assert.equal(grouped.length, 5);
     assert.deepEqual(
       grouped.map((g) => g.cues.length),
-      [3, 6, 6, 3, 4],
+      [3, 6, 7, 3, 4],
     );
     assert.equal(
       grouped.reduce((sum, g) => sum + g.cues.length, 0),
-      22,
+      23,
     );
   });
 });
@@ -476,7 +482,7 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
       assert.deepEqual(catalog.counts, {
         audioFound: 0,
         videoFound: 0,
-        totalCues: 22,
+        totalCues: 23,
         hasIdleVideo: false,
       });
     } finally {
@@ -502,7 +508,7 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
     assert.deepEqual(data.counts, {
       audioFound: 5,
       videoFound: 1,
-      totalCues: 22,
+      totalCues: 23,
       hasIdleVideo: true,
     });
 
@@ -721,6 +727,46 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
       assert.deepEqual(app.getSyncState().score, { znatoki: 3, viewers: 2 });
     } finally {
       sse.close();
+    }
+  });
+
+  it("wires repository media/manifest.json with 17 valid cues and resolves any present audio files", async () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const repoMediaDir = path.join(repoRoot, "media");
+    const manifestRaw = await fsp.readFile(path.join(repoMediaDir, "manifest.json"), "utf8");
+    const manifest = JSON.parse(manifestRaw);
+
+    assert.equal(typeof manifest.cues, "object");
+    assert.notEqual(manifest.cues, null);
+    const manifestEntries = Object.entries(manifest.cues);
+    assert.equal(manifestEntries.length, 17);
+    for (const [cueId] of manifestEntries) {
+      assert.equal(CUE_BY_ID.has(cueId), true, `Unknown cue ID in manifest.json: ${cueId}`);
+    }
+    assert.equal(CUE_BY_ID.has("correct_4"), true);
+    assert.equal(Object.hasOwn(manifest.cues, "correct_4"), true);
+
+    const repoApp = createChgkServer({ rootDir: repoRoot, mediaDir: repoMediaDir, keepAliveMs: 0 });
+    try {
+      const catalog = await repoApp.scanMediaCatalog();
+      assert.equal(catalog.counts.totalCues, 23);
+
+      let audioFiles = new Set();
+      try {
+        const entries = await fsp.readdir(path.join(repoMediaDir, "audio"));
+        audioFiles = new Set(entries);
+      } catch {
+        audioFiles = new Set();
+      }
+
+      for (const [cueId, entry] of manifestEntries) {
+        if (audioFiles.has(entry.audio)) {
+          assert.equal(catalog.cues[cueId].audioFile, entry.audio);
+          assert.equal(catalog.cues[cueId].audioUrl, `/media/audio/${encodeURIComponent(entry.audio)}`);
+        }
+      }
+    } finally {
+      await repoApp.close();
     }
   });
 });

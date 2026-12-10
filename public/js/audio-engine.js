@@ -750,6 +750,57 @@ export const SYNTH_PRESETS = Object.freeze({
     return { nodes, stopAtSec: total };
   },
 
+  correct_4(ctx, destination, cue, startTime) {
+    const nodes = [];
+    const total = cue.durationSec;
+    // Upbeat F-major big-band swing brass progression
+    const lead = [349.23, 440.0, 523.25, 587.33, 698.46, 587.33, 523.25, 440.0];
+    const bass = [87.31, 110.0, 130.81, 146.83];
+    const chords = [
+      [349.23, 440.0, 523.25, 659.25],
+      [261.63, 329.63, 392.0, 466.16],
+    ];
+    buildPatternLoop(ctx, destination, nodes, startTime, total, 0.3, (i, t, dur) => {
+      scheduleTone(ctx, destination, nodes, {
+        freq: lead[i % lead.length],
+        type: "sawtooth",
+        filterFreq: 2150,
+        start: t,
+        duration: Math.min(0.24, dur),
+        peak: 0.14,
+        attack: 0.01,
+      });
+      if (i % 2 === 0) {
+        scheduleTimpani(ctx, destination, nodes, {
+          freq: bass[Math.floor(i / 2) % bass.length],
+          start: t,
+          duration: 0.24,
+          peak: 0.15,
+        });
+      } else {
+        scheduleNoiseHit(ctx, destination, nodes, {
+          start: t,
+          duration: 0.045,
+          filterType: "highpass",
+          freq: 5200,
+          peak: 0.06,
+        });
+      }
+      if (i % 4 === 0) {
+        scheduleChord(ctx, destination, nodes, {
+          freqs: chords[Math.floor(i / 4) % chords.length],
+          start: t,
+          duration: Math.min(0.48, dur * 1.4),
+          type: "sawtooth",
+          filterFreq: 2000,
+          peak: 0.15,
+          attack: 0.015,
+        });
+      }
+    });
+    return { nodes, stopAtSec: total };
+  },
+
   wrong_1(ctx, destination, cue, startTime) {
     const nodes = [];
     const total = cue.durationSec;

@@ -1,0 +1,21 @@
+{
+  "cues": {
+    "zarathustra": { "audio": "meeting.mp3" },
+    "volchok": { "audio": "volchok лошадь.mp3" },
+    "gong": { "audio": "chgk2_gong.mp3" },
+    "minute_60": { "audio": "02 ЧГК Beep.mp3" },
+    "blitz_20": { "audio": "20 секунд начало отсчета.mp3" },
+    "black_box": { "audio": "yashik.mp3" },
+    "tea_pause": { "audio": "chajnaja-pauza.mp3" },
+    "correct_1": { "audio": "pause1.mp3" },
+    "correct_2": { "audio": "pause3.mp3" },
+    "correct_3": { "audio": "correct3_sing_sing_sing_L_Prima.mp3" },
+    "correct_4": { "audio": "correct_alt_pause6.mp3" },
+    "wrong_1": { "audio": "неправильный саксофон.mp3" },
+    "wrong_2": { "audio": "неправильный ответ тромбон.mp3" },
+    "wrong_3": { "audio": "неправильный с пианино.mp3" },
+    "win_znatoki": { "audio": "chgk2_end.mp3" },
+    "win_viewers": { "audio": "ending.mp3" },
+    "crystal_owl": { "audio": "chgk2_owl.mp3" }
+  }
+}
