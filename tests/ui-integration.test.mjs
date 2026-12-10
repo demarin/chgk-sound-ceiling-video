@@ -5,7 +5,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { CUES, IDLE_CEILING_VIDEO } from "../public/js/catalog.js";
+import { CUES, CUE_BY_ID, IDLE_CEILING_VIDEO } from "../public/js/catalog.js";
 import { TransitionController } from "../public/js/transition-controller.js";
 import { SYNTH_PRESETS, ChgkAudioEngine } from "../public/js/audio-engine.js";
 import { VISUAL_PRESETS, ChgkVideoEngine } from "../public/js/video-engine.js";
@@ -275,12 +275,23 @@ describe("ChGK Stage 02 UI, Engines & Integration Contracts", () => {
     );
   });
 
-  it("provides frozen SYNTH_PRESETS for all 24 cues and VISUAL_PRESETS for idle + all cues", () => {
+  it("provides frozen SYNTH_PRESETS for all 22 cues and VISUAL_PRESETS for idle + all cues", () => {
     assert.equal(Object.isFrozen(SYNTH_PRESETS), true);
     assert.equal(Object.isFrozen(VISUAL_PRESETS), true);
     assert.equal(typeof ChgkAudioEngine, "function");
     assert.equal(typeof ChgkVideoEngine, "function");
     assert.equal(typeof ScreenTargetController, "function");
+
+    assert.equal(CUES.length, 22);
+    assert.equal(CUE_BY_ID.size, 22);
+    assert.equal(CUE_BY_ID.has("sector_zero"), false);
+    assert.equal(CUE_BY_ID.has("sector_13"), false);
+    assert.equal(Object.hasOwn(SYNTH_PRESETS, "sector_zero"), false);
+    assert.equal(Object.hasOwn(SYNTH_PRESETS, "sector_13"), false);
+    assert.deepEqual(
+      Object.keys(SYNTH_PRESETS).sort(),
+      CUES.map((c) => c.id).sort(),
+    );
 
     assert.equal(
       typeof VISUAL_PRESETS[IDLE_CEILING_VIDEO.visualPreset],
@@ -302,7 +313,7 @@ describe("ChGK Stage 02 UI, Engines & Integration Contracts", () => {
     }
   });
 
-  it("runs all 24 synth presets (including exact 50/60s and 15/20s timer beeps) and 11 canvas presets cleanly", () => {
+  it("runs all 22 synth presets (including exact 50/60s and 15/20s timer beeps) and 11 canvas presets cleanly", () => {
     for (const cue of CUES) {
       const ctx = createFakeAudioContext();
       const dest = ctx.createGain();

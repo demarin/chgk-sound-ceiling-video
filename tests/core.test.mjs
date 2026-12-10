@@ -162,9 +162,9 @@ describe("Catalog (public/js/catalog.js)", () => {
     });
   });
 
-  it("exports 24 frozen cues with unique IDs, unique hotkeys, valid presets, and exact timer beeps", () => {
+  it("exports 22 frozen cues with unique IDs, unique hotkeys, valid presets, and exact timer beeps", () => {
     assert.equal(Object.isFrozen(CUES), true);
-    assert.equal(CUES.length, 24);
+    assert.equal(CUES.length, 22);
 
     const allowedVariants = new Set(["default", "timer", "correct", "wrong", "gold", "special"]);
     const allowedVisualPresets = new Set([
@@ -226,20 +226,24 @@ describe("Catalog (public/js/catalog.js)", () => {
   });
 
   it("provides accurate lookup via CUE_BY_ID, getCueById, and getCuesByCategory", () => {
-    assert.equal(CUE_BY_ID.size, 24);
+    assert.equal(CUE_BY_ID.size, 22);
     assert.equal(getCueById("volchok")?.hotkey, "KeyV");
     assert.equal(getCueById("credits_macabre")?.category, "finale");
     assert.equal(getCueById("nonexistent"), null);
+    assert.equal(CUE_BY_ID.has("sector_zero"), false);
+    assert.equal(CUE_BY_ID.has("sector_13"), false);
+    assert.equal(getCueById("sector_zero"), null);
+    assert.equal(getCueById("sector_13"), null);
 
     const grouped = getCuesByCategory();
     assert.equal(grouped.length, 5);
     assert.deepEqual(
       grouped.map((g) => g.cues.length),
-      [3, 6, 6, 5, 4],
+      [3, 6, 6, 3, 4],
     );
     assert.equal(
       grouped.reduce((sum, g) => sum + g.cues.length, 0),
-      24,
+      22,
     );
   });
 });
@@ -472,7 +476,7 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
       assert.deepEqual(catalog.counts, {
         audioFound: 0,
         videoFound: 0,
-        totalCues: 24,
+        totalCues: 22,
         hasIdleVideo: false,
       });
     } finally {
@@ -498,7 +502,7 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
     assert.deepEqual(data.counts, {
       audioFound: 5,
       videoFound: 1,
-      totalCues: 24,
+      totalCues: 22,
       hasIdleVideo: true,
     });
 

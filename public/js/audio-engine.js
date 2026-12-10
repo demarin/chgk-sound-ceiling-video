@@ -841,37 +841,6 @@ export const SYNTH_PRESETS = Object.freeze({
     return { nodes, stopAtSec: total };
   },
 
-  sector_zero(ctx, destination, cue, startTime) {
-    const nodes = [];
-    const total = cue.durationSec;
-    // Energetic Doop-style Charleston bass & staccato stabs
-    const pattern = [146.83, 220.0, 174.61, 196.0];
-    buildPatternLoop(ctx, destination, nodes, startTime, total, 0.25, (i, t, dur) => {
-      scheduleTone(ctx, destination, nodes, {
-        freq: pattern[i % pattern.length] * 0.5,
-        type: "sawtooth",
-        start: t,
-        duration: Math.min(0.18, dur),
-        peak: 0.16,
-        attack: 0.005,
-        filterFreq: 950,
-      });
-      if (i % 4 === 0 || i % 4 === 3) {
-        scheduleChord(ctx, destination, nodes, {
-          freqs: [293.66, 369.99, 440.0, 587.33],
-          start: t,
-          duration: Math.min(0.14, dur),
-          type: "square",
-          filterFreq: 2100,
-          peak: 0.14,
-          attack: 0.005,
-          release: 0.04,
-        });
-      }
-    });
-    return { nodes, stopAtSec: total };
-  },
-
   sector_superblitz(ctx, destination, cue, startTime) {
     const nodes = [];
     const total = cue.durationSec;
@@ -897,34 +866,6 @@ export const SYNTH_PRESETS = Object.freeze({
           attack: 0.005,
         });
       }
-    });
-    return { nodes, stopAtSec: total };
-  },
-
-  sector_13(ctx, destination, cue, startTime) {
-    const nodes = [];
-    const total = cue.durationSec;
-    // Cyber telemetry chimes + glassy digital pad
-    scheduleChord(ctx, destination, nodes, {
-      freqs: [220.0, 329.63, 493.88, 659.25],
-      start: startTime,
-      duration: total - 0.1,
-      type: "sine",
-      peak: 0.14,
-      attack: 0.25,
-      release: 0.5,
-    });
-    const pings = [880, 1174.66, 1318.51, 1567.98, 1760];
-    buildPatternLoop(ctx, destination, nodes, startTime, total, 0.45, (i, t, dur) => {
-      scheduleFmTone(ctx, destination, nodes, {
-        carrierFreq: pings[i % pings.length],
-        modFreq: pings[i % pings.length] * 1.5,
-        modIndex: 120,
-        start: t,
-        duration: Math.min(0.35, dur),
-        peak: 0.14,
-        attack: 0.004,
-      });
     });
     return { nodes, stopAtSec: total };
   },
