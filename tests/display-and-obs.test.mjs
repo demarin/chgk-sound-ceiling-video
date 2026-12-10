@@ -1,0 +1,1241 @@
+import { describe, it, before, after } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import crypto from "node:crypto";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { CUE_BY_ID } from "../public/js/catalog.js";
+import { SYNTH_PRESETS, ChgkAudioEngine } from "../public/js/audio-engine.js";
+import { ScreenTargetController } from "../public/js/operator-app.js";
+import { createChgkServer, buildKioskArgs } from "../server.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = path.resolve(__dirname, "..");
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+function httpRequest({ port, method = "GET", reqPath = "/", headers = {}, body = null }) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        method,
+        path: reqPath,
+        headers,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          const buf = Buffer.concat(chunks);
+          resolve({
+            statusCode: res.statusCode,
+            headers: res.headers,
+            body: buf,
+            text: buf.toString("utf8"),
+          });
+        });
+      },
+    );
+    req.on("error", reject);
+    if (body !== null) {
+      req.write(body);
+    }
+    req.end();
+  });
+}
+
+function encodeMaskedClientFrame(opcode, payloadBuf = Buffer.alloc(0), { fin = true, masked = true, force64BitLen = null } = {}) {
+  const buf = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf);
+  const len = force64BitLen !== null ? force64BitLen : buf.length;
+  const b0 = (fin ? 0x80 : 0x00) | (opcode & 0x0f);
+  const maskBit = masked ? 0x80 : 0x00;
+
+  let header;
+  if (force64BitLen === null && len < 126) {
+    header = Buffer.allocUnsafe(2);
+    header[0] = b0;
+    header[1] = maskBit | len;
+  } else if (force64BitLen === null && len <= 65535) {
+    header = Buffer.allocUnsafe(4);
+    header[0] = b0;
+    header[1] = maskBit | 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.allocUnsafe(10);
+    header[0] = b0;
+    header[1] = maskBit | 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+
+  if (!masked) {
+    return Buffer.concat([header, buf]);
+  }
+
+  const maskKey = crypto.randomBytes(4);
+  const maskedPayload = Buffer.allocUnsafe(buf.length);
+  for (let i = 0; i < buf.length; i += 1) {
+    maskedPayload[i] = buf[i] ^ maskKey[i & 3];
+  }
+  return Buffer.concat([header, maskKey, maskedPayload]);
+}
+
+function connectRawWebSocket(port, reqPath = "/ws") {
+  return new Promise((resolve, reject) => {
+    const key = crypto.randomBytes(16).toString("base64");
+    const expectedAccept = crypto.createHash("sha1").update(key + WS_GUID).digest("base64");
+
+    const req = http.request({
+      hostname: "127.0.0.1",
+      port,
+      method: "GET",
+      path: reqPath,
+      headers: {
+        Connection: "Upgrade",
+        Upgrade: "websocket",
+        "Sec-WebSocket-Version": "13",
+        "Sec-WebSocket-Key": key,
+      },
+    });
+
+    req.on("error", reject);
+
+    req.on("response", (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        reject(new Error(`Unexpected HTTP response ${res.statusCode}: ${Buffer.concat(chunks).toString("utf8")}`));
+      });
+    });
+
+    req.on("upgrade", (res, socket, head) => {
+      try {
+        assert.equal(res.statusCode, 101);
+        assert.equal(res.headers["sec-websocket-accept"], expectedAccept);
+      } catch (err) {
+        socket.destroy();
+        reject(err);
+        return;
+      }
+
+      let rxBuf = head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
+      const frames = [];
+      const waiters = [];
+      let closedPromiseResolve;
+      const closedPromise = new Promise((r) => {
+        closedPromiseResolve = r;
+      });
+
+      function pushFrame(frame) {
+        if (waiters.length > 0) {
+          const idx = waiters.findIndex((w) => !w.predicate || w.predicate(frame));
+          if (idx !== -1) {
+            const [waiter] = waiters.splice(idx, 1);
+            clearTimeout(waiter.timer);
+            waiter.resolve(frame);
+            return;
+          }
+        }
+        frames.push(frame);
+      }
+
+      function parseFrames() {
+        while (rxBuf.length >= 2) {
+          const b0 = rxBuf[0];
+          const b1 = rxBuf[1];
+          const opcode = b0 & 0x0f;
+          const masked = (b1 & 0x80) !== 0;
+          let payloadLen = b1 & 0x7f;
+          let offset = 2;
+
+          if (payloadLen === 126) {
+            if (rxBuf.length < 4) break;
+            payloadLen = rxBuf.readUInt16BE(2);
+            offset = 4;
+          } else if (payloadLen === 127) {
+            if (rxBuf.length < 10) break;
+            payloadLen = Number(rxBuf.readBigUInt64BE(2));
+            offset = 10;
+          }
+
+          const maskOffset = masked ? 4 : 0;
+          if (rxBuf.length < offset + maskOffset + payloadLen) {
+            break;
+          }
+
+          const payload = Buffer.from(rxBuf.subarray(offset + maskOffset, offset + maskOffset + payloadLen));
+          rxBuf = rxBuf.subarray(offset + maskOffset + payloadLen);
+
+          let json = null;
+          if (opcode === 0x1) {
+            json = JSON.parse(payload.toString("utf8"));
+          } else if (opcode === 0x8 && payload.length >= 2) {
+            json = { closeCode: payload.readUInt16BE(0), reason: payload.subarray(2).toString("utf8") };
+          }
+          pushFrame({ opcode, payload, json });
+        }
+      }
+
+      socket.on("data", (chunk) => {
+        rxBuf = rxBuf.length === 0 ? Buffer.from(chunk) : Buffer.concat([rxBuf, chunk]);
+        parseFrames();
+      });
+
+      socket.on("close", () => {
+        closedPromiseResolve();
+      });
+
+      socket.on("error", () => {
+        closedPromiseResolve();
+      });
+
+      if (rxBuf.length > 0) {
+        parseFrames();
+      }
+
+      resolve({
+        socket,
+        headers: res.headers,
+        nextFrame(predicate = null, timeoutMs = 3000) {
+          const existingIdx = frames.findIndex((f) => !predicate || predicate(f));
+          if (existingIdx !== -1) {
+            const [match] = frames.splice(existingIdx, 1);
+            return Promise.resolve(match);
+          }
+          return new Promise((resWait, rejWait) => {
+            const waiter = {
+              predicate,
+              resolve: resWait,
+              timer: setTimeout(() => {
+                const i = waiters.indexOf(waiter);
+                if (i !== -1) waiters.splice(i, 1);
+                rejWait(new Error("Timed out waiting for WS frame"));
+              }, timeoutMs),
+            };
+            waiters.push(waiter);
+          });
+        },
+        async nextJson(type = null, timeoutMs = 3000) {
+          const frame = await this.nextFrame(
+            (f) => f.opcode === 0x1 && (!type || f.json?.type === type),
+            timeoutMs,
+          );
+          return frame.json;
+        },
+        sendJson(obj) {
+          socket.write(encodeMaskedClientFrame(0x1, Buffer.from(JSON.stringify(obj), "utf8")));
+        },
+        sendRaw(buf) {
+          socket.write(buf);
+        },
+        waitClosed() {
+          return closedPromise;
+        },
+        close() {
+          if (!socket.destroyed) {
+            try {
+              const codeBuf = Buffer.allocUnsafe(2);
+              codeBuf.writeUInt16BE(1000, 0);
+              socket.end(encodeMaskedClientFrame(0x8, codeBuf));
+            } catch {
+              socket.destroy();
+            }
+          }
+          return closedPromise;
+        },
+      });
+    });
+
+    req.end();
+  });
+}
+
+function openSseClient(port, reqPath = "/api/events") {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        method: "GET",
+        path: reqPath,
+      },
+      (res) => {
+        res.setEncoding("utf8");
+        let buffer = "";
+        const events = [];
+        const waiters = [];
+
+        function flushFrames() {
+          while (true) {
+            const idx = buffer.indexOf("\n\n");
+            if (idx === -1) break;
+            const rawFrame = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 2);
+            if (!rawFrame.trim() || rawFrame.startsWith(":")) continue;
+
+            let eventName = "message";
+            const dataLines = [];
+            for (const line of rawFrame.split("\n")) {
+              if (line.startsWith("event:")) {
+                eventName = line.slice(6).trim();
+              } else if (line.startsWith("data:")) {
+                dataLines.push(line.slice(5).trim());
+              }
+            }
+            const parsed = {
+              event: eventName,
+              data: dataLines.length > 0 ? JSON.parse(dataLines.join("\n")) : null,
+            };
+            if (waiters.length > 0) {
+              waiters.shift().resolve(parsed);
+            } else {
+              events.push(parsed);
+            }
+          }
+        }
+
+        res.on("data", (chunk) => {
+          buffer += chunk;
+          flushFrames();
+        });
+
+        resolve({
+          nextEvent(timeoutMs = 3000) {
+            if (events.length > 0) return Promise.resolve(events.shift());
+            return new Promise((resWait, rejWait) => {
+              const waiter = {
+                resolve(ev) {
+                  clearTimeout(timer);
+                  resWait(ev);
+                },
+              };
+              const timer = setTimeout(() => {
+                const i = waiters.indexOf(waiter);
+                if (i !== -1) waiters.splice(i, 1);
+                rejWait(new Error("Timed out waiting for SSE event"));
+              }, timeoutMs);
+              waiters.push(waiter);
+            });
+          },
+          close() {
+            req.destroy();
+            res.destroy();
+          },
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+function createFakeBufferAudioContext() {
+  const scheduled = {
+    oscillators: [],
+    bufferSources: [],
+    expRamps: [],
+  };
+
+  function makeAudioParam(initial = 0) {
+    const param = {
+      value: initial,
+      setValueAtTime(val) {
+        param.value = val;
+      },
+      linearRampToValueAtTime(val) {
+        param.value = val;
+      },
+      exponentialRampToValueAtTime(val, atTime) {
+        assert.ok(val > 0, `exponentialRampToValueAtTime target must be > 0, got ${val}`);
+        scheduled.expRamps.push({ val, atTime });
+        param.value = val;
+      },
+      cancelScheduledValues() {},
+    };
+    return param;
+  }
+
+  const ctx = {
+    scheduled,
+    sampleRate: 44100,
+    currentTime: 10,
+    state: "running",
+    destination: { connect() {} },
+    async resume() {
+      ctx.state = "running";
+    },
+    async close() {},
+    createGain() {
+      return {
+        gain: makeAudioParam(1),
+        connect() {},
+        disconnect() {},
+      };
+    },
+    createOscillator() {
+      const osc = {
+        type: "sine",
+        frequency: makeAudioParam(440),
+        detune: makeAudioParam(0),
+        startedAt: null,
+        stoppedAt: null,
+        connect() {},
+        disconnect() {},
+        start(t) {
+          osc.startedAt = t;
+        },
+        stop(t) {
+          osc.stoppedAt = t;
+        },
+      };
+      scheduled.oscillators.push(osc);
+      return osc;
+    },
+    createBiquadFilter() {
+      return {
+        type: "lowpass",
+        frequency: makeAudioParam(1000),
+        Q: makeAudioParam(1),
+        connect() {},
+        disconnect() {},
+      };
+    },
+    createBuffer(channels, length) {
+      return {
+        numberOfChannels: channels,
+        length,
+        getChannelData() {
+          return new Float32Array(length);
+        },
+      };
+    },
+    createBufferSource() {
+      const src = {
+        buffer: null,
+        loop: false,
+        onended: null,
+        startedArgs: null,
+        stopped: false,
+        connect() {},
+        disconnect() {},
+        start(when, offset) {
+          src.startedArgs = { when, offset };
+        },
+        stop() {
+          src.stopped = true;
+        },
+      };
+      scheduled.bufferSources.push(src);
+      return src;
+    },
+    async decodeAudioData(arrayBuf) {
+      const text = Buffer.from(arrayBuf).toString("utf8");
+      if (text === "CORRUPT") {
+        throw new Error("Unable to decode audio data");
+      }
+      return {
+        duration: 40,
+        numberOfChannels: 2,
+        sampleRate: 44100,
+        tag: text,
+      };
+    },
+  };
+  return ctx;
+}
+
+describe("Stage 03 — RFC 6455 WebSocket /ws, OBS Telemetry & Network API", () => {
+  let app;
+  let port;
+
+  before(async () => {
+    app = createChgkServer({ rootDir: ROOT_DIR, keepAliveMs: 0 });
+    await new Promise((resolve) => {
+      app.server.listen(0, "127.0.0.1", () => {
+        port = app.server.address().port;
+        resolve();
+      });
+    });
+  });
+
+  after(async () => {
+    await app?.close();
+  });
+
+  it("rejects non-/ws upgrades with 404 and invalid upgrade headers with 400", async () => {
+    await assert.rejects(
+      () => connectRawWebSocket(port, "/invalid-ws"),
+      /Unexpected HTTP response 404/,
+    );
+
+    const badUpgrade = await new Promise((resolve, reject) => {
+      const req = http.request({
+        hostname: "127.0.0.1",
+        port,
+        method: "GET",
+        path: "/ws",
+        headers: {
+          Connection: "Upgrade",
+          Upgrade: "websocket",
+          "Sec-WebSocket-Version": "13",
+        },
+      });
+      req.on("response", (res) => resolve(res.statusCode));
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(badUpgrade, 400);
+  });
+
+  it("completes RFC 6455 handshake, pushes WELCOME, forwards OPERATOR_SYNC & POST /api/sync with elapsedSec, and tracks OBS_STATUS", async () => {
+    const sse = await openSseClient(port, "/api/events");
+    const initialSse = await sse.nextEvent();
+    assert.equal(initialSse.event, "sync");
+    assert.equal(initialSse.data.activeCueId, null);
+
+    const obsWs = await connectRawWebSocket(port, "/ws?role=obs&clientId=obs-studio-1");
+    const operatorWs = await connectRawWebSocket(port, "/ws?role=operator&clientId=op-1");
+
+    try {
+      const obsWelcome = await obsWs.nextJson("WELCOME");
+      assert.equal(typeof obsWelcome.serverNowMs, "number");
+      assert.equal(obsWelcome.state.ceilingVideoId, "idle");
+      assert.equal(obsWelcome.obsTelemetry.connectedCount, 1);
+      assert.equal(obsWelcome.network.port, port);
+      assert.ok(obsWelcome.network.fallbackObsUrl.endsWith(`:${port}/obs-audio.html`));
+
+      const opWelcome = await operatorWs.nextJson("WELCOME");
+      assert.equal(opWelcome.obsTelemetry.connectedCount, 1);
+
+      // SSE must emit event: obs upon OBS connection mutation
+      const sseObsConnect = await sse.nextEvent();
+      assert.equal(sseObsConnect.event, "obs");
+      assert.equal(sseObsConnect.data.connectedCount, 1);
+
+      // OBS_STATUS update -> OBS_TELEMETRY over WS, SSE, and GET /api/network
+      obsWs.sendJson({
+        type: "OBS_STATUS",
+        clientId: "obs-studio-1",
+        preloadedCount: 5,
+        totalAudioFiles: 7,
+        audioUnlocked: true,
+        activeCueId: null,
+        userAgent: "OBS-CEF/103",
+      });
+
+      const opTelemetry = await operatorWs.nextJson("OBS_TELEMETRY");
+      assert.equal(opTelemetry.obsTelemetry.connectedCount, 1);
+      assert.equal(opTelemetry.obsTelemetry.preloadedCount, 5);
+      assert.equal(opTelemetry.obsTelemetry.totalAudioFiles, 7);
+      assert.equal(opTelemetry.obsTelemetry.audioUnlocked, true);
+
+      const sseObsUpdate = await sse.nextEvent();
+      assert.equal(sseObsUpdate.event, "obs");
+      assert.equal(sseObsUpdate.data.preloadedCount, 5);
+
+      const netRes = await httpRequest({ port, reqPath: "/api/network" });
+      assert.equal(netRes.statusCode, 200);
+      const netJson = JSON.parse(netRes.text);
+      assert.equal(netJson.port, port);
+      assert.equal(netJson.obsTelemetry.preloadedCount, 5);
+      assert.equal(netJson.obsTelemetry.clients[0].transport, "ws");
+
+      // Operator sends OPERATOR_SYNC (using >126 byte 16-bit masked payload) -> pushed to OBS WS + SSE
+      const opSyncState = {
+        activeCueId: "minute_60",
+        fadingOutCueIds: [],
+        ceilingVideoId: "minute_60",
+        transition: {
+          type: "START",
+          cueId: "minute_60",
+          sessionId: "op-session-1",
+          startedAtMs: Date.now(),
+        },
+        transitionSeq: 1,
+        fadeDurationMs: 700,
+        masterVolume: 0.88,
+        score: { znatoki: 2, viewers: 1 },
+        mediaVersion: 1,
+      };
+      operatorWs.sendJson({ type: "OPERATOR_SYNC", state: opSyncState });
+
+      const obsSync = await obsWs.nextJson("SYNC_STATE");
+      assert.equal(obsSync.state.activeCueId, "minute_60");
+      assert.equal(obsSync.state.transitionSeq, 1);
+      assert.ok(typeof obsSync.state.serverStartedAtMs === "number");
+      assert.ok(obsSync.state.elapsedSec >= 0 && obsSync.state.elapsedSec < 5);
+
+      const sseSync = await sse.nextEvent();
+      assert.equal(sseSync.event, "sync");
+      assert.equal(sseSync.data.activeCueId, "minute_60");
+
+      // Wait 40ms then POST /api/sync volume tweak -> elapsedSec preserves and grows, wsClients returned
+      await new Promise((r) => setTimeout(r, 40));
+      const postRes = await httpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/sync",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...opSyncState,
+          masterVolume: 0.65,
+        }),
+      });
+      assert.equal(postRes.statusCode, 200);
+      const postJson = JSON.parse(postRes.text);
+      assert.equal(postJson.clients, 1);
+      assert.equal(postJson.wsClients, 2);
+      assert.ok(postJson.state.elapsedSec >= 0.03);
+
+      const obsVolSync = await obsWs.nextJson("SYNC_STATE");
+      assert.equal(obsVolSync.state.masterVolume, 0.65);
+
+      const sseVolSync = await sse.nextEvent();
+      assert.equal(sseVolSync.event, "sync");
+
+      // Fragmented text frame (0x1 fin=false followed by 0x0 fin=true) + PING -> PONG
+      const fragPart1 = Buffer.from('{"type":', "utf8");
+      const fragPart2 = Buffer.from('"PING"}', "utf8");
+      operatorWs.sendRaw(encodeMaskedClientFrame(0x1, fragPart1, { fin: false }));
+      operatorWs.sendRaw(encodeMaskedClientFrame(0x0, fragPart2, { fin: true }));
+      const pongJson = await operatorWs.nextJson("PONG");
+      assert.equal(typeof pongJson.serverNowMs, "number");
+
+      // Raw RFC 6455 Ping (0x9) -> Pong (0xA)
+      operatorWs.sendRaw(encodeMaskedClientFrame(0x9, Buffer.from("hb")));
+      const pongFrame = await operatorWs.nextFrame((f) => f.opcode === 0xA);
+      assert.equal(pongFrame.payload.toString("utf8"), "hb");
+
+      // Disconnect OBS WS -> cleans up obsClients & notifies operator
+      await obsWs.close();
+      const opAfterDisconnect = await operatorWs.nextJson("OBS_TELEMETRY");
+      assert.equal(opAfterDisconnect.obsTelemetry.connectedCount, 0);
+
+      const sseObsDisconnect = await sse.nextEvent();
+      assert.equal(sseObsDisconnect.event, "obs");
+      assert.equal(sseObsDisconnect.data.connectedCount, 0);
+
+      // HTTP fallback POST /api/obs-status
+      const httpObsRes = await httpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/obs-status",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clientId: "obs-http-fallback",
+          preloadedCount: 3,
+          totalAudioFiles: 4,
+          audioUnlocked: true,
+          activeCueId: "minute_60",
+        }),
+      });
+      assert.equal(httpObsRes.statusCode, 200);
+      const httpObsJson = JSON.parse(httpObsRes.text);
+      assert.equal(httpObsJson.ok, true);
+      assert.equal(httpObsJson.obsTelemetry.connectedCount, 1);
+      assert.equal(httpObsJson.obsTelemetry.clients[0].transport, "http");
+      assert.equal(app.getObsTelemetry().preloadedCount, 3);
+    } finally {
+      await obsWs.close();
+      await operatorWs.close();
+      sse.close();
+    }
+  });
+
+  it("survives malformed JSON, oversized 64-bit frames, unmasked frames, and binary opcodes cleanly", async () => {
+    const ws1 = await connectRawWebSocket(port, "/ws?role=operator");
+    await ws1.nextJson("WELCOME");
+
+    // Malformed JSON must not disconnect or crash
+    ws1.sendRaw(encodeMaskedClientFrame(0x1, Buffer.from("{not-valid-json")));
+    ws1.sendJson({ type: "PING" });
+    const pong = await ws1.nextJson("PONG");
+    assert.equal(pong.type, "PONG");
+    await ws1.close();
+
+    // Oversized 64-bit frame (> 64 KB) -> close 1009
+    const wsBig = await connectRawWebSocket(port, "/ws?role=obs");
+    await wsBig.nextJson("WELCOME");
+    wsBig.sendRaw(encodeMaskedClientFrame(0x1, Buffer.alloc(0), { force64BitLen: 100000 }));
+    const bigClose = await wsBig.nextFrame((f) => f.opcode === 0x8);
+    assert.equal(bigClose.json.closeCode, 1009);
+    await wsBig.waitClosed();
+
+    // Unmasked client frame -> close 1002
+    const wsUnmasked = await connectRawWebSocket(port, "/ws?role=obs");
+    await wsUnmasked.nextJson("WELCOME");
+    wsUnmasked.sendRaw(encodeMaskedClientFrame(0x1, Buffer.from("{}"), { masked: false }));
+    const protoClose = await wsUnmasked.nextFrame((f) => f.opcode === 0x8);
+    assert.equal(protoClose.json.closeCode, 1002);
+    await wsUnmasked.waitClosed();
+
+    // Binary opcode -> close 1003
+    const wsBin = await connectRawWebSocket(port, "/ws?role=obs");
+    await wsBin.nextJson("WELCOME");
+    wsBin.sendRaw(encodeMaskedClientFrame(0x2, Buffer.from([1, 2, 3])));
+    const binClose = await wsBin.nextFrame((f) => f.opcode === 0x8);
+    assert.equal(binClose.json.closeCode, 1003);
+    await wsBin.waitClosed();
+
+    // Server still healthy after malformed clients
+    const healthRes = await httpRequest({ port, reqPath: "/api/network" });
+    assert.equal(healthRes.statusCode, 200);
+  });
+});
+
+describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () => {
+  it("builds exact Chromium --app --kiosk flags via buildKioskArgs()", () => {
+    const args = buildKioskArgs({
+      url: "http://localhost:3000/projector.html?kiosk=1",
+      bounds: { x: 1920, y: 0, width: 1920, height: 1080 },
+      profileDir: "/tmp/chgk-kiosk",
+    });
+
+    assert.deepEqual(args, [
+      "--user-data-dir=/tmp/chgk-kiosk",
+      "--app=http://localhost:3000/projector.html?kiosk=1",
+      "--window-position=1920,0",
+      "--window-size=1920,1080",
+      "--kiosk",
+      "--autoplay-policy=no-user-gesture-required",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-infobars",
+      "--disable-session-crashed-bubble",
+    ]);
+  });
+
+  it("normalizes displays, launches native kiosk with exact flags, kills previous process on relaunch, and closes cleanly", async () => {
+    const launchedCalls = [];
+    const killedPids = [];
+    let nextPid = 9001;
+
+    const app = createChgkServer({
+      rootDir: ROOT_DIR,
+      keepAliveMs: 0,
+      displayDetector: async () => [
+        {
+          DeviceName: "\\\\.\\DISPLAY1",
+          Primary: true,
+          Bounds: { X: 0, Y: 0, Width: 1920, Height: 1080 },
+        },
+        {
+          DeviceName: "\\\\.\\DISPLAY2",
+          Primary: false,
+          Bounds: { X: 1920, Y: 0, Width: 1920, Height: 1080 },
+        },
+      ],
+      kioskLauncher: async ({ url, bounds, displayId, profileDir, args }) => {
+        const pid = nextPid++;
+        launchedCalls.push({ pid, url, bounds, displayId, profileDir, args });
+        const listeners = new Map();
+        return {
+          pid,
+          on(ev, fn) {
+            listeners.set(ev, fn);
+          },
+          kill() {
+            killedPids.push(pid);
+          },
+        };
+      },
+    });
+
+    let port;
+    await new Promise((resolve) => {
+      app.server.listen(0, "127.0.0.1", () => {
+        port = app.server.address().port;
+        resolve();
+      });
+    });
+
+    try {
+      const dispRes = await httpRequest({ port, reqPath: "/api/displays" });
+      assert.equal(dispRes.statusCode, 200);
+      const dispJson = JSON.parse(dispRes.text);
+      assert.equal(dispJson.nativeKioskSupported, true);
+      assert.equal(dispJson.browserExecutableFound, true);
+      assert.equal(dispJson.displays.length, 2);
+      assert.deepEqual(dispJson.displays[1], {
+        id: "\\\\.\\DISPLAY2",
+        label: "Экран 2 (1920\u00d71080, Внешний)",
+        isPrimary: false,
+        bounds: { x: 1920, y: 0, width: 1920, height: 1080 },
+        source: "native",
+      });
+
+      // Launch on external display
+      const launch1 = await httpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/projector/launch",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ displayId: "\\\\.\\DISPLAY2" }),
+      });
+      assert.equal(launch1.statusCode, 200);
+      const launch1Json = JSON.parse(launch1.text);
+      assert.equal(launch1Json.ok, true);
+      assert.equal(launch1Json.mode, "native-kiosk");
+      assert.equal(launch1Json.kioskState.active, true);
+      assert.equal(launch1Json.kioskState.pid, 9001);
+
+      assert.equal(launchedCalls.length, 1);
+      assert.equal(launchedCalls[0].url, `http://localhost:${port}/projector.html?kiosk=1`);
+      assert.ok(launchedCalls[0].args.includes("--kiosk"));
+      assert.ok(launchedCalls[0].args.includes("--window-position=1920,0"));
+      assert.ok(launchedCalls[0].args.includes("--window-size=1920,1080"));
+      assert.ok(launchedCalls[0].args.includes("--autoplay-policy=no-user-gesture-required"));
+      assert.ok(
+        launchedCalls[0].args.includes(`--app=http://localhost:${port}/projector.html?kiosk=1`),
+      );
+
+      // Relaunch on primary display -> must kill previous process 9001 first
+      const launch2 = await httpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/projector/launch",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ displayId: "\\\\.\\DISPLAY1" }),
+      });
+      assert.equal(launch2.statusCode, 200);
+      const launch2Json = JSON.parse(launch2.text);
+      assert.equal(launch2Json.kioskState.pid, 9002);
+      assert.deepEqual(killedPids, [9001]);
+
+      // Close projector -> must kill 9002 and mark inactive
+      const closeRes = await httpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/projector/close",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(closeRes.statusCode, 200);
+      const closeJson = JSON.parse(closeRes.text);
+      assert.equal(closeJson.ok, true);
+      assert.equal(closeJson.kioskState.active, false);
+      assert.deepEqual(killedPids, [9001, 9002]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("returns fallbackToBrowser: true on non-Windows hosts without custom launcher and drives ScreenTargetController fallback", async () => {
+    const app = createChgkServer({
+      rootDir: ROOT_DIR,
+      keepAliveMs: 0,
+      displayDetector: async () => ({
+        platform: "linux",
+        nativeKioskSupported: false,
+        browserExecutableFound: false,
+        displays: [],
+      }),
+    });
+
+    let port;
+    await new Promise((resolve) => {
+      app.server.listen(0, "127.0.0.1", () => {
+        port = app.server.address().port;
+        resolve();
+      });
+    });
+
+    try {
+      const dispRes = await httpRequest({ port, reqPath: "/api/displays" });
+      assert.equal(dispRes.statusCode, 200);
+      const dispJson = JSON.parse(dispRes.text);
+      assert.equal(dispJson.nativeKioskSupported, false);
+      assert.deepEqual(dispJson.displays, []);
+
+      const launchRes = await httpRequest({
+        port,
+        method: "POST",
+        reqPath: "/api/projector/launch",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(launchRes.statusCode, 200);
+      const launchJson = JSON.parse(launchRes.text);
+      assert.equal(launchJson.ok, false);
+      assert.equal(launchJson.fallbackToBrowser, true);
+    } finally {
+      await app.close();
+    }
+
+    // Exercise ScreenTargetController with browser fallback + getScreenDetails + requestFullscreen
+    const prevWindow = globalThis.window;
+    const prevFetch = globalThis.fetch;
+    const openedPopups = [];
+    const fullscreenCalls = [];
+    const extScreen = {
+      label: "Projector HDMI",
+      isPrimary: false,
+      left: 1920,
+      top: 0,
+      width: 1920,
+      height: 1080,
+      availLeft: 1920,
+      availTop: 0,
+      availWidth: 1920,
+      availHeight: 1080,
+    };
+
+    globalThis.fetch = async (url) => {
+      if (url === "/api/displays") {
+        return {
+          ok: true,
+          async json() {
+            return {
+              platform: "linux",
+              nativeKioskSupported: false,
+              browserExecutableFound: false,
+              displays: [],
+              kioskState: { active: false },
+            };
+          },
+        };
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    };
+
+    globalThis.window = {
+      async getScreenDetails() {
+        return {
+          currentScreen: { isPrimary: true, left: 0, top: 0, width: 1920, height: 1080 },
+          screens: [
+            { label: "Laptop", isPrimary: true, left: 0, top: 0, width: 1920, height: 1080 },
+            extScreen,
+          ],
+        };
+      },
+      open(url, target, features) {
+        const loadListeners = [];
+        const win = {
+          closed: false,
+          url,
+          target,
+          features,
+          focused: false,
+          focus() {
+            win.focused = true;
+          },
+          close() {
+            win.closed = true;
+          },
+          addEventListener(ev, fn) {
+            if (ev === "load") loadListeners.push(fn);
+          },
+          document: {
+            documentElement: {
+              async requestFullscreen(opts) {
+                fullscreenCalls.push(opts);
+              },
+            },
+          },
+          triggerLoad() {
+            for (const fn of loadListeners) fn();
+          },
+        };
+        openedPopups.push(win);
+        return win;
+      },
+    };
+
+    try {
+      const targetCtrl = new ScreenTargetController();
+      const detected = await targetCtrl.detectDisplays({ requestBrowserPermission: true });
+      assert.equal(detected.displays.length, 2);
+      assert.equal(detected.selectedDisplay.isPrimary, false);
+      assert.equal(detected.selectedDisplay.bounds.x, 1920);
+
+      const opened = await targetCtrl.openProjector();
+      assert.equal(opened.placement, "external-screen");
+      assert.equal(openedPopups.length, 1);
+      assert.match(openedPopups[0].features, /left=1920,top=0,width=1920,height=1080/);
+      openedPopups[0].triggerLoad();
+      assert.equal(fullscreenCalls.length, 1);
+      assert.equal(fullscreenCalls[0].screen, extScreen);
+      assert.equal(targetCtrl.isOpen(), true);
+
+      await targetCtrl.closeProjector();
+      assert.equal(targetCtrl.isOpen(), false);
+      assert.equal(openedPopups[0].closed, true);
+    } finally {
+      globalThis.window = prevWindow;
+      globalThis.fetch = prevFetch;
+    }
+
+    // Exercise ScreenTargetController native kiosk launch + close against real HTTP server
+    const kioskKills = [];
+    const kioskServerApp = createChgkServer({
+      rootDir: ROOT_DIR,
+      keepAliveMs: 0,
+      displayDetector: async () => [
+        { id: "DISP1", isPrimary: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 } },
+        { id: "DISP2", isPrimary: false, bounds: { x: 1920, y: 0, width: 1920, height: 1080 } },
+      ],
+      kioskLauncher: async () => ({
+        pid: 4242,
+        on() {},
+        kill() {
+          kioskKills.push(4242);
+        },
+      }),
+    });
+    let kioskPort;
+    await new Promise((resolve) => {
+      kioskServerApp.server.listen(0, "127.0.0.1", () => {
+        kioskPort = kioskServerApp.server.address().port;
+        resolve();
+      });
+    });
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (url, opts) => origFetch(`http://127.0.0.1:${kioskPort}${url}`, opts);
+    try {
+      const nativeCtrl = new ScreenTargetController();
+      const det = await nativeCtrl.detectDisplays();
+      assert.equal(det.nativeKioskSupported, true);
+      assert.equal(det.selectedDisplay.id, "DISP2");
+
+      const launched = await nativeCtrl.openProjector();
+      assert.equal(launched.mode, "native-kiosk");
+      assert.equal(nativeCtrl.isOpen(), true);
+
+      await nativeCtrl.closeProjector();
+      assert.equal(nativeCtrl.isOpen(), false);
+      assert.deepEqual(kioskKills, [4242]);
+    } finally {
+      globalThis.fetch = origFetch;
+      await kioskServerApp.close();
+    }
+  });
+});
+
+describe("Stage 03 — ChgkAudioEngine RAM Preloading, Offset Buffer Playback & Countdown Synth Catch-Up", () => {
+  it("preloads AudioBuffers with partial-failure tolerance, plays at offsetSec from RAM, reports progress, and handles onended/fade", async () => {
+    const prevAudioContext = globalThis.AudioContext;
+    const prevAudio = globalThis.Audio;
+    const fakeCtx = createFakeBufferAudioContext();
+    globalThis.AudioContext = function FakeAudioContext() {
+      return fakeCtx;
+    };
+    globalThis.Audio = function ForbiddenHtmlAudio() {
+      throw new Error("HTMLAudioElement must not be created when RAM AudioBuffer is cached");
+    };
+
+    try {
+      const naturalEnds = [];
+      const progressSnapshots = [];
+      const engine = new ChgkAudioEngine({
+        initialVolume: 0.9,
+        onNaturalEnd: (id) => naturalEnds.push(id),
+        onPreloadProgress: (stats) => progressSnapshots.push(stats),
+      });
+
+      engine.updateMediaMap({
+        cues: {
+          gong: { audioUrl: "/media/audio/gong.mp3" },
+          volchok: { audioUrl: "/media/audio/volchok.mp3" },
+          black_box: { audioUrl: "/media/audio/corrupt.mp3" },
+        },
+        idleVideoUrl: null,
+      });
+
+      const fetchedUrls = [];
+      const stats = await engine.preloadAllAudio({
+        fetchFn: async (url) => {
+          fetchedUrls.push(url);
+          if (url.includes("volchok")) {
+            return { ok: false, status: 404 };
+          }
+          if (url.includes("corrupt")) {
+            return {
+              ok: true,
+              async arrayBuffer() {
+                return new TextEncoder().encode("CORRUPT").buffer;
+              },
+            };
+          }
+          return {
+            ok: true,
+            async arrayBuffer() {
+              return new TextEncoder().encode("VALID-GONG-MP3").buffer;
+            },
+          };
+        },
+      });
+
+      assert.equal(fetchedUrls.length, 3);
+      assert.deepEqual(stats, { preloadedCount: 1, totalAudioFiles: 3, loading: false });
+      assert.ok(progressSnapshots.some((s) => s.loading === true));
+      assert.equal(progressSnapshots[progressSnapshots.length - 1].loading, false);
+
+      // Start cached cue at mid-track offsetSec = 24.5 (must use BufferSource, not HTMLAudioElement)
+      await engine.startCue("gong", { offsetSec: 24.5 });
+      assert.equal(fakeCtx.scheduled.bufferSources.length, 1);
+      const src1 = fakeCtx.scheduled.bufferSources[0];
+      assert.equal(src1.startedArgs.when, 10);
+      assert.equal(src1.startedArgs.offset, 24.5);
+
+      fakeCtx.currentTime = 13.0; // +3.0s elapsed -> 27.5s total
+      const progress = engine.getPlaybackProgress("gong");
+      assert.equal(progress.source, "buffer");
+      assert.equal(progress.durationSec, 40);
+      assert.equal(progress.elapsedSec, 27.5);
+      assert.equal(progress.remainingSec, 12.5);
+      assert.ok(Math.abs(progress.progress - 27.5 / 40) < 1e-6);
+
+      // Natural end triggers onNaturalEnd
+      src1.onended();
+      assert.deepEqual(naturalEnds, ["gong"]);
+      assert.equal(engine.getPlaybackProgress("gong"), null);
+
+      // Start again then fadeOutVoice -> onended must be cleared and NOT trigger onNaturalEnd
+      await engine.startCue("gong", { offsetSec: 5 });
+      const src2 = fakeCtx.scheduled.bufferSources[1];
+      engine.fadeOutVoice("gong", 50);
+      assert.equal(src2.onended, null);
+      await new Promise((r) => setTimeout(r, 130));
+      assert.deepEqual(naturalEnds, ["gong"]);
+
+      // Updating media URL evicts stale decoded buffer
+      engine.updateMediaMap({
+        cues: {
+          gong: { audioUrl: "/media/audio/gong_v2.mp3" },
+        },
+      });
+      assert.equal(engine.getPreloadStats().preloadedCount, 0);
+
+      engine.dispose();
+    } finally {
+      globalThis.AudioContext = prevAudioContext;
+      globalThis.Audio = prevAudio;
+    }
+  });
+
+  it("schedules countdown synth catch-up beeps accurately at offsetSec=45 (minute_60) and offsetSec=12 (blitz_20)", () => {
+    const ctx60 = createFakeBufferAudioContext();
+    const dest60 = ctx60.createGain();
+    const minuteCue = CUE_BY_ID.get("minute_60");
+    const res60 = SYNTH_PRESETS.minute_60(ctx60, dest60, minuteCue, 10, 45);
+
+    assert.ok(Math.abs(res60.stopAtSec - 15.85) < 1e-6);
+
+    const oscs60 = ctx60.scheduled.oscillators;
+    // Start beep (880Hz) must NOT be scheduled when offsetSec=45
+    assert.equal(oscs60.some((o) => o.frequency.value === 880), false);
+    // Warning 1046.5Hz must fire at +5.0s and +5.22s (startTime 10 -> 15.0 and 15.22)
+    assert.ok(
+      oscs60.some((o) => o.frequency.value === 1046.5 && Math.abs(o.startedAt - 15.0) < 1e-4),
+    );
+    assert.ok(
+      oscs60.some((o) => o.frequency.value === 1046.5 && Math.abs(o.startedAt - 15.22) < 1e-4),
+    );
+    // Final 1318.5Hz must fire at +15.0s (startTime 10 -> 25.0)
+    assert.ok(
+      oscs60.some((o) => o.frequency.value === 1318.5 && Math.abs(o.startedAt - 25.0) < 1e-4),
+    );
+
+    const ctx20 = createFakeBufferAudioContext();
+    const dest20 = ctx20.createGain();
+    const blitzCue = CUE_BY_ID.get("blitz_20");
+    const res20 = SYNTH_PRESETS.blitz_20(ctx20, dest20, blitzCue, 20, 12);
+    assert.ok(Math.abs(res20.stopAtSec - 8.85) < 1e-6);
+    const oscs20 = ctx20.scheduled.oscillators;
+    assert.equal(oscs20.some((o) => o.frequency.value === 880), false);
+    assert.ok(
+      oscs20.some((o) => o.frequency.value === 1046.5 && Math.abs(o.startedAt - 23.0) < 1e-4),
+    );
+    assert.ok(
+      oscs20.some((o) => o.frequency.value === 1046.5 && Math.abs(o.startedAt - 23.22) < 1e-4),
+    );
+    assert.ok(
+      oscs20.some((o) => o.frequency.value === 1318.5 && Math.abs(o.startedAt - 28.0) < 1e-4),
+    );
+  });
+});
+
+describe("Stage 03 — Static Assets, Transparent OBS CSS & DOM/UI Contracts", () => {
+  let app;
+  let port;
+
+  before(async () => {
+    app = createChgkServer({ rootDir: ROOT_DIR, keepAliveMs: 0 });
+    await new Promise((resolve) => {
+      app.server.listen(0, "127.0.0.1", () => {
+        port = app.server.address().port;
+        resolve();
+      });
+    });
+  });
+
+  after(async () => {
+    await app?.close();
+  });
+
+  it("serves /obs-audio.html, /obs-audio, /obs-audio/, and /js/obs-audio-app.js with HTTP 200", async () => {
+    const routes = [
+      ["/obs-audio.html", "text/html; charset=utf-8"],
+      ["/obs-audio", "text/html; charset=utf-8"],
+      ["/obs-audio/", "text/html; charset=utf-8"],
+      ["/js/obs-audio-app.js", "text/javascript; charset=utf-8"],
+    ];
+
+    for (const [reqPath, expectedMime] of routes) {
+      const res = await httpRequest({ port, reqPath });
+      assert.equal(res.statusCode, 200, `Expected 200 for ${reqPath}`);
+      assert.equal(res.headers["content-type"], expectedMime);
+      assert.ok(res.text.trim().length > 0);
+    }
+  });
+
+  it("enforces transparent OBS background, required DOM IDs, and zero audio delay sliders", async () => {
+    const [obsHtmlRes, indexHtmlRes, obsJsRes, operatorJsRes] = await Promise.all([
+      httpRequest({ port, reqPath: "/obs-audio.html" }),
+      httpRequest({ port, reqPath: "/index.html" }),
+      httpRequest({ port, reqPath: "/js/obs-audio-app.js" }),
+      httpRequest({ port, reqPath: "/js/operator-app.js" }),
+    ]);
+
+    assert.match(obsHtmlRes.text, /background:\s*transparent\s*!important/);
+    assert.match(obsHtmlRes.text, /id=["']obs-debug-hud["']/);
+    assert.match(obsHtmlRes.text, /id=["']obs-unlock-banner["']/);
+    assert.match(
+      obsHtmlRes.text,
+      /<script[^>]+type=["']module["'][^>]+src=["']\/js\/obs-audio-app\.js["']/,
+    );
+
+    // Zero audio delay sliders/inputs in either obs-audio.html or index.html
+    assert.doesNotMatch(obsHtmlRes.text, /<input\b|delay|sync-?offset/i);
+    assert.doesNotMatch(indexHtmlRes.text, /delay|sync-?offset/i);
+
+    for (const id of [
+      "obs-status-badge",
+      "btn-copy-obs-url",
+      "select-projector-display",
+      "btn-detect-displays",
+      "btn-open-projector",
+      "btn-close-projector",
+    ]) {
+      assert.match(
+        indexHtmlRes.text,
+        new RegExp(`id=["']${id}["']`),
+        `index.html missing id="${id}"`,
+      );
+    }
+
+    assert.ok(obsJsRes.text.includes('"/api/media"'));
+    assert.ok(obsJsRes.text.includes('"/api/obs-status"'));
+    assert.ok(obsJsRes.text.includes('EventSource("/api/events")'));
+    assert.ok(obsJsRes.text.includes("/ws?role=obs"));
+
+    assert.ok(operatorJsRes.text.includes('"/api/displays"'));
+    assert.ok(operatorJsRes.text.includes('"/api/projector/launch"'));
+    assert.ok(operatorJsRes.text.includes('"/api/projector/close"'));
+    assert.ok(operatorJsRes.text.includes('"/api/network"'));
+    assert.ok(operatorJsRes.text.includes("/ws?role=operator"));
+  });
+});

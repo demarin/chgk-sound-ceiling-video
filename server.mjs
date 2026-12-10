@@ -1,8 +1,11 @@
 /**
- * Zero-dependency Node.js HTTP Static, Media Auto-Discovery, HTTP 206 Range & SSE Sync Server.
+ * Zero-dependency Node.js HTTP Static, Media Auto-Discovery, HTTP 206 Range,
+ * SSE + RFC 6455 WebSocket Sync & Hybrid Multi-Monitor Kiosk Server.
  */
 
 import http from "node:http";
+import crypto from "node:crypto";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -13,6 +16,11 @@ import { CUES, IDLE_CEILING_VIDEO } from "./public/js/catalog.js";
 const AUDIO_EXTENSIONS = [".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus"];
 const VIDEO_EXTENSIONS = [".mp4", ".webm", ".mov", ".m4v"];
 const MAX_SYNC_BODY_BYTES = 32768;
+
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_WS_PAYLOAD_BYTES = 65536;
+const MAX_WS_BUFFER_BYTES = 131072;
+const OBS_HTTP_STALE_MS = 45000;
 
 const MEDIA_MIME_TYPES = {
   ".mp3": "audio/mpeg",
@@ -57,6 +65,23 @@ function isSafeOverrideFilename(value) {
   );
 }
 
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseFiniteNumber(value) {
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") {
+    return null;
+  }
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function clampNonNegInt(value, fallback = 0) {
+  const num = parseFiniteNumber(value);
+  return num !== null ? Math.max(0, Math.floor(num)) : fallback;
+}
+
 function sendJson(res, statusCode, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
@@ -74,6 +99,90 @@ function sendText(res, statusCode, message, extraHeaders = {}) {
     ...extraHeaders,
   });
   res.end(message);
+}
+
+function readJsonBody(req, res, maxBytes = MAX_SYNC_BODY_BYTES, { allowEmpty = false } = {}) {
+  return new Promise((resolve) => {
+    const contentLengthHeader = req.headers["content-length"];
+    if (contentLengthHeader !== undefined) {
+      const declaredLen = Number(contentLengthHeader);
+      if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+        req.resume();
+        sendJson(res, 413, { error: "Payload Too Large" });
+        resolve(undefined);
+        return;
+      }
+    }
+
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    req.on("data", (chunk) => {
+      if (settled) {
+        return;
+      }
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        settled = true;
+        chunks.length = 0;
+        req.resume();
+        sendJson(res, 413, { error: "Payload Too Large" });
+        resolve(undefined);
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on("error", () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (!res.headersSent) {
+        sendJson(res, 400, { error: "Request Stream Error" });
+      }
+      resolve(undefined);
+    });
+
+    req.on("close", () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve(undefined);
+    });
+
+    req.on("end", () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+
+      const rawText = Buffer.concat(chunks).toString("utf8").trim();
+      if (rawText === "" && allowEmpty) {
+        resolve({});
+        return;
+      }
+
+      let parsed;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        sendJson(res, 400, { error: "Invalid JSON payload" });
+        resolve(undefined);
+        return;
+      }
+
+      if (!isPlainObject(parsed)) {
+        sendJson(res, 400, { error: "Sync payload must be a JSON object" });
+        resolve(undefined);
+        return;
+      }
+
+      resolve(parsed);
+    });
+  });
 }
 
 async function listRegularFiles(dirPath) {
@@ -150,7 +259,7 @@ async function loadManifest(mediaDir) {
   try {
     const raw = await fsp.readFile(manifestPath, "utf8");
     const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    if (isPlainObject(parsed)) {
       return parsed;
     }
   } catch {
@@ -159,11 +268,178 @@ async function loadManifest(mediaDir) {
   return null;
 }
 
+function encodeWsFrame(opcode, payloadBuf = Buffer.alloc(0)) {
+  const buf = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf);
+  const len = buf.length;
+  const firstByte = 0x80 | (opcode & 0x0f);
+
+  let header;
+  if (len < 126) {
+    header = Buffer.allocUnsafe(2);
+    header[0] = firstByte;
+    header[1] = len;
+  } else if (len <= 65535) {
+    header = Buffer.allocUnsafe(4);
+    header[0] = firstByte;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.allocUnsafe(10);
+    header[0] = firstByte;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+
+  return len === 0 ? header : Buffer.concat([header, buf]);
+}
+
+function findWindowsBrowserExecutable() {
+  if (process.platform !== "win32") {
+    return null;
+  }
+  const pf = process.env.ProgramFiles || "C:\\Program Files";
+  const pf86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+  const localAppData = process.env.LocalAppData || "";
+
+  const candidates = [
+    path.win32.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+    path.win32.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+    ...(localAppData
+      ? [path.win32.join(localAppData, "Google", "Chrome", "Application", "chrome.exe")]
+      : []),
+    path.win32.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+    path.win32.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+  ];
+
+  for (const exePath of candidates) {
+    try {
+      if (fs.existsSync(exePath)) {
+        return exePath;
+      }
+    } catch {
+      // Ignore permission or stat issues on candidate paths
+    }
+  }
+  return null;
+}
+
+function detectWindowsDisplaysDefault() {
+  if (process.platform !== "win32") {
+    return Promise.resolve([]);
+  }
+
+  const psScript = [
+    "Add-Type -AssemblyName System.Windows.Forms",
+    "@([System.Windows.Forms.Screen]::AllScreens | ForEach-Object {",
+    "  [PSCustomObject]@{",
+    "    DeviceName = $_.DeviceName",
+    "    Primary = $_.Primary",
+    "    Bounds = @{ X = $_.Bounds.X; Y = $_.Bounds.Y; Width = $_.Bounds.Width; Height = $_.Bounds.Height }",
+    "    WorkingArea = @{ X = $_.WorkingArea.X; Y = $_.WorkingArea.Y; Width = $_.WorkingArea.Width; Height = $_.WorkingArea.Height }",
+    "  }",
+    "}) | ConvertTo-Json -Compress -Depth 4",
+  ].join("; ");
+
+  return new Promise((resolve) => {
+    execFile(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", psScript],
+      { timeout: 3500, windowsHide: true },
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolve([]);
+          return;
+        }
+        try {
+          const parsed = JSON.parse(stdout.trim());
+          if (Array.isArray(parsed)) {
+            resolve(parsed);
+          } else if (isPlainObject(parsed)) {
+            resolve([parsed]);
+          } else {
+            resolve([]);
+          }
+        } catch {
+          resolve([]);
+        }
+      },
+    );
+  });
+}
+
+function normalizeDisplay(raw, index) {
+  const item = isPlainObject(raw) ? raw : {};
+  const boundsRaw = isPlainObject(item.bounds)
+    ? item.bounds
+    : isPlainObject(item.Bounds)
+      ? item.Bounds
+      : isPlainObject(item.workingArea)
+        ? item.workingArea
+        : isPlainObject(item.WorkingArea)
+          ? item.WorkingArea
+          : item;
+
+  const x = parseFiniteNumber(boundsRaw.x ?? boundsRaw.X ?? item.x ?? item.left) ?? 0;
+  const y = parseFiniteNumber(boundsRaw.y ?? boundsRaw.Y ?? item.y ?? item.top) ?? 0;
+  const rawW = parseFiniteNumber(boundsRaw.width ?? boundsRaw.Width ?? item.width);
+  const rawH = parseFiniteNumber(boundsRaw.height ?? boundsRaw.Height ?? item.height);
+  const width = rawW !== null && rawW > 0 ? Math.round(rawW) : 1920;
+  const height = rawH !== null && rawH > 0 ? Math.round(rawH) : 1080;
+
+  const isPrimary = Boolean(item.isPrimary ?? item.primary ?? item.Primary ?? false);
+  const rawId = item.id ?? item.deviceName ?? item.DeviceName;
+  const id =
+    typeof rawId === "string" && rawId.trim().length > 0 ? rawId.trim() : `display-${index + 1}`;
+
+  const rawLabel = item.label;
+  const label =
+    typeof rawLabel === "string" && rawLabel.trim().length > 0
+      ? rawLabel.trim()
+      : `Экран ${index + 1} (${width}\u00d7${height}${isPrimary ? ", Основной" : ", Внешний"})`;
+
+  const source = typeof item.source === "string" && item.source.length > 0 ? item.source : "native";
+
+  return {
+    id,
+    label,
+    isPrimary,
+    bounds: {
+      x: Math.round(x),
+      y: Math.round(y),
+      width,
+      height,
+    },
+    source,
+  };
+}
+
+export function buildKioskArgs({ url, bounds, profileDir }) {
+  const x = Math.round(parseFiniteNumber(bounds?.x) ?? 0);
+  const y = Math.round(parseFiniteNumber(bounds?.y) ?? 0);
+  const width = Math.round(parseFiniteNumber(bounds?.width) ?? 1920);
+  const height = Math.round(parseFiniteNumber(bounds?.height) ?? 1080);
+
+  return [
+    `--user-data-dir=${profileDir}`,
+    `--app=${url}`,
+    `--window-position=${x},${y}`,
+    `--window-size=${width},${height}`,
+    "--kiosk",
+    "--autoplay-policy=no-user-gesture-required",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-infobars",
+    "--disable-session-crashed-bubble",
+  ];
+}
+
 export function createChgkServer({
   rootDir = path.dirname(fileURLToPath(import.meta.url)),
   publicDir,
   mediaDir,
   keepAliveMs = 15000,
+  displayDetector,
+  kioskLauncher,
 } = {}) {
   const resolvedRootDir = path.resolve(rootDir);
   const resolvedPublicDir = path.resolve(publicDir ?? path.join(resolvedRootDir, "public"));
@@ -172,6 +448,21 @@ export function createChgkServer({
   const resolvedVideoDir = path.join(resolvedMediaDir, "video");
 
   const sseClients = new Set();
+  const wsClients = new Set();
+  const obsClients = new Map();
+  let wsSeq = 0;
+
+  let activeKioskProc = null;
+  let kioskState = {
+    active: false,
+    pid: null,
+    displayId: null,
+    bounds: null,
+    url: null,
+    args: [],
+    startedAtMs: null,
+  };
+
   const syncState = {
     activeCueId: null,
     fadingOutCueIds: [],
@@ -183,13 +474,75 @@ export function createChgkServer({
     score: { znatoki: 0, viewers: 0 },
     mediaVersion: 0,
     updatedAtMs: Date.now(),
+    serverStartedAtMs: null,
   };
 
   function getSyncState() {
+    const elapsedSec =
+      syncState.activeCueId && Number.isFinite(syncState.serverStartedAtMs)
+        ? Math.max(0, (Date.now() - syncState.serverStartedAtMs) / 1000)
+        : 0;
+
     return {
       ...syncState,
       fadingOutCueIds: [...syncState.fadingOutCueIds],
       score: { ...syncState.score },
+      serverStartedAtMs: syncState.serverStartedAtMs,
+      elapsedSec,
+    };
+  }
+
+  function getKioskState() {
+    return {
+      ...kioskState,
+      bounds: kioskState.bounds ? { ...kioskState.bounds } : null,
+      args: [...kioskState.args],
+    };
+  }
+
+  function pruneStaleObsClients() {
+    const now = Date.now();
+    let changed = false;
+    for (const [id, entry] of [...obsClients.entries()]) {
+      if (entry.transport === "http" && now - entry.lastSeenMs > OBS_HTTP_STALE_MS) {
+        obsClients.delete(id);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function getObsTelemetry() {
+    pruneStaleObsClients();
+    const entries = [...obsClients.values()].sort((a, b) => b.lastSeenMs - a.lastSeenMs);
+    const latest = entries[0] ?? null;
+
+    return {
+      connectedCount: entries.length,
+      preloadedCount: latest ? latest.preloadedCount : 0,
+      totalAudioFiles: latest ? latest.totalAudioFiles : 0,
+      audioUnlocked: entries.some((entry) => Boolean(entry.audioUnlocked)),
+      clients: entries.map(({ socket: _socket, ...publicEntry }) => ({ ...publicEntry })),
+    };
+  }
+
+  function getServerPort() {
+    const addr = server.listening ? server.address() : null;
+    if (addr && typeof addr === "object" && Number.isFinite(addr.port)) {
+      return addr.port;
+    }
+    return Number(process.env.PORT) || 3000;
+  }
+
+  function getNetworkInfo() {
+    const port = getServerPort();
+    const lanIps = getLanIpv4Addresses();
+    return {
+      port,
+      lanIps,
+      obsAudioUrls: lanIps.map((ip) => `http://${ip}:${port}/obs-audio.html`),
+      fallbackObsUrl: `http://localhost:${port}/obs-audio.html`,
+      obsTelemetry: getObsTelemetry(),
     };
   }
 
@@ -207,8 +560,140 @@ export function createChgkServer({
     }
   }
 
+  function sendWsJson(wsClient, payloadObj) {
+    if (wsClient.closed || wsClient.socket.destroyed || !wsClient.socket.writable) {
+      return;
+    }
+    try {
+      const frame = encodeWsFrame(0x1, Buffer.from(JSON.stringify(payloadObj), "utf8"));
+      wsClient.socket.write(frame);
+    } catch {
+      wsClient.destroy();
+    }
+  }
+
+  function broadcastWs(payloadObj) {
+    if (wsClients.size === 0) {
+      return;
+    }
+    const frame = encodeWsFrame(0x1, Buffer.from(JSON.stringify(payloadObj), "utf8"));
+    for (const wsClient of [...wsClients]) {
+      if (wsClient.closed || wsClient.socket.destroyed || !wsClient.socket.writable) {
+        wsClient.destroy();
+        continue;
+      }
+      try {
+        wsClient.socket.write(frame);
+      } catch {
+        wsClient.destroy();
+      }
+    }
+  }
+
+  function broadcastObsTelemetry() {
+    const obsTelemetry = getObsTelemetry();
+    broadcastWs({ type: "OBS_TELEMETRY", obsTelemetry });
+    broadcastSse("obs", obsTelemetry);
+    return obsTelemetry;
+  }
+
+  function applySyncUpdate(parsed) {
+    if (!isPlainObject(parsed)) {
+      return null;
+    }
+
+    const prevCueId = syncState.activeCueId;
+    const prevSeq = syncState.transitionSeq;
+
+    if ("activeCueId" in parsed && (parsed.activeCueId === null || typeof parsed.activeCueId === "string")) {
+      syncState.activeCueId = parsed.activeCueId;
+    }
+    if (Array.isArray(parsed.fadingOutCueIds)) {
+      syncState.fadingOutCueIds = parsed.fadingOutCueIds.filter((id) => typeof id === "string");
+    }
+    if (typeof parsed.ceilingVideoId === "string" && parsed.ceilingVideoId.length > 0) {
+      syncState.ceilingVideoId = parsed.ceilingVideoId;
+    }
+    if ("transition" in parsed && (parsed.transition === null || isPlainObject(parsed.transition))) {
+      syncState.transition = parsed.transition;
+    }
+    const nextSeq = parseFiniteNumber(parsed.transitionSeq);
+    if (nextSeq !== null) {
+      syncState.transitionSeq = nextSeq;
+    }
+    const nextFade = parseFiniteNumber(parsed.fadeDurationMs);
+    if (nextFade !== null) {
+      syncState.fadeDurationMs = nextFade;
+    }
+    const nextVol = parseFiniteNumber(parsed.masterVolume);
+    if (nextVol !== null) {
+      syncState.masterVolume = nextVol;
+    }
+    if (isPlainObject(parsed.score)) {
+      const nextZnatoki = parseFiniteNumber(parsed.score.znatoki);
+      if (nextZnatoki !== null) {
+        syncState.score.znatoki = nextZnatoki;
+      }
+      const nextViewers = parseFiniteNumber(parsed.score.viewers);
+      if (nextViewers !== null) {
+        syncState.score.viewers = nextViewers;
+      }
+    }
+    const nextMediaVer = parseFiniteNumber(parsed.mediaVersion);
+    if (nextMediaVer !== null) {
+      syncState.mediaVersion = nextMediaVer;
+    }
+
+    const nowMs = Date.now();
+    syncState.updatedAtMs = nowMs;
+
+    const transitionType = syncState.transition?.type ?? null;
+    if (syncState.activeCueId === null) {
+      syncState.serverStartedAtMs = null;
+    } else if (
+      syncState.activeCueId !== prevCueId ||
+      (syncState.transitionSeq !== prevSeq &&
+        (transitionType === "START" || transitionType === "CROSSFADE")) ||
+      syncState.serverStartedAtMs === null
+    ) {
+      syncState.serverStartedAtMs = nowMs;
+    }
+
+    const snapshot = getSyncState();
+    broadcastSse("sync", snapshot);
+    broadcastWs({ type: "SYNC_STATE", serverNowMs: nowMs, state: snapshot });
+    return snapshot;
+  }
+
+  function upsertObsClient(clientId, data, { transport, socketRef = null }) {
+    const existing = obsClients.get(clientId);
+    const nextEntry = {
+      clientId,
+      transport,
+      preloadedCount: clampNonNegInt(data?.preloadedCount, existing?.preloadedCount ?? 0),
+      totalAudioFiles: clampNonNegInt(data?.totalAudioFiles, existing?.totalAudioFiles ?? 0),
+      audioUnlocked:
+        typeof data?.audioUnlocked === "boolean"
+          ? data.audioUnlocked
+          : Boolean(existing?.audioUnlocked ?? false),
+      activeCueId:
+        data && "activeCueId" in data && (data.activeCueId === null || typeof data.activeCueId === "string")
+          ? data.activeCueId
+          : (existing?.activeCueId ?? null),
+      userAgent:
+        typeof data?.userAgent === "string"
+          ? data.userAgent.slice(0, 256)
+          : (existing?.userAgent ?? ""),
+      lastSeenMs: Date.now(),
+      socket: socketRef,
+    };
+    obsClients.set(clientId, nextEntry);
+    return nextEntry;
+  }
+
   let keepAliveTimer = null;
   if (Number.isFinite(keepAliveMs) && keepAliveMs > 0) {
+    const pingFrame = encodeWsFrame(0x9, Buffer.alloc(0));
     keepAliveTimer = setInterval(() => {
       for (const clientRes of [...sseClients]) {
         try {
@@ -216,6 +701,20 @@ export function createChgkServer({
         } catch {
           sseClients.delete(clientRes);
         }
+      }
+      for (const wsClient of [...wsClients]) {
+        if (wsClient.closed || wsClient.socket.destroyed || !wsClient.socket.writable) {
+          wsClient.destroy();
+          continue;
+        }
+        try {
+          wsClient.socket.write(pingFrame);
+        } catch {
+          wsClient.destroy();
+        }
+      }
+      if (pruneStaleObsClients()) {
+        broadcastObsTelemetry();
       }
     }, keepAliveMs);
     keepAliveTimer.unref();
@@ -231,9 +730,7 @@ export function createChgkServer({
     const audioFileSet = new Set(audioFiles);
     const videoFileSet = new Set(videoFiles);
     const cueOverrides =
-      manifest && manifest.cues && typeof manifest.cues === "object" && !Array.isArray(manifest.cues)
-        ? manifest.cues
-        : manifest;
+      manifest && isPlainObject(manifest.cues) ? manifest.cues : manifest;
 
     let idleVideoFile = matchMediaFile(IDLE_CEILING_VIDEO.id, videoFiles, VIDEO_EXTENSIONS);
     if (manifest && isSafeOverrideFilename(manifest.idleVideo) && videoFileSet.has(manifest.idleVideo)) {
@@ -249,7 +746,7 @@ export function createChgkServer({
       let videoFile = matchMediaFile(cue.id, videoFiles, VIDEO_EXTENSIONS);
 
       const override = cueOverrides?.[cue.id];
-      if (override && typeof override === "object" && !Array.isArray(override)) {
+      if (isPlainObject(override)) {
         if (isSafeOverrideFilename(override.audio) && audioFileSet.has(override.audio)) {
           audioFile = override.audio;
         }
@@ -286,6 +783,106 @@ export function createChgkServer({
         hasIdleVideo: Boolean(idleVideoUrl),
       },
     };
+  }
+
+  async function detectDisplaysPayload() {
+    const hasCustomDetector = typeof displayDetector === "function";
+    const hasCustomLauncher = typeof kioskLauncher === "function";
+
+    if (hasCustomDetector) {
+      const detected = await displayDetector();
+      if (Array.isArray(detected)) {
+        const displays = detected.map((item, idx) => normalizeDisplay(item, idx));
+        const browserExecutableFound = hasCustomLauncher
+          ? true
+          : process.platform === "win32"
+            ? Boolean(findWindowsBrowserExecutable())
+            : false;
+        const nativeKioskSupported = hasCustomLauncher
+          ? true
+          : process.platform === "win32" && browserExecutableFound;
+        return {
+          platform: process.platform,
+          nativeKioskSupported,
+          browserExecutableFound,
+          displays,
+          kioskState: getKioskState(),
+        };
+      }
+      if (isPlainObject(detected)) {
+        const platform = typeof detected.platform === "string" ? detected.platform : process.platform;
+        const rawDisplays = Array.isArray(detected.displays) ? detected.displays : [];
+        const displays = rawDisplays.map((item, idx) => normalizeDisplay(item, idx));
+        const browserExecutableFound =
+          typeof detected.browserExecutableFound === "boolean"
+            ? detected.browserExecutableFound
+            : hasCustomLauncher
+              ? true
+              : platform === "win32"
+                ? Boolean(findWindowsBrowserExecutable())
+                : false;
+        const nativeKioskSupported =
+          typeof detected.nativeKioskSupported === "boolean"
+            ? detected.nativeKioskSupported
+            : hasCustomLauncher
+              ? true
+              : platform === "win32" && browserExecutableFound;
+        return {
+          platform,
+          nativeKioskSupported,
+          browserExecutableFound,
+          displays,
+          kioskState: getKioskState(),
+        };
+      }
+    }
+
+    if (process.platform === "win32") {
+      const rawDisplays = await detectWindowsDisplaysDefault();
+      const displays = rawDisplays.map((item, idx) => normalizeDisplay(item, idx));
+      const browserExecutableFound = Boolean(findWindowsBrowserExecutable());
+      return {
+        platform: process.platform,
+        nativeKioskSupported: hasCustomLauncher || browserExecutableFound,
+        browserExecutableFound,
+        displays,
+        kioskState: getKioskState(),
+      };
+    }
+
+    return {
+      platform: process.platform,
+      nativeKioskSupported: hasCustomLauncher,
+      browserExecutableFound: hasCustomLauncher,
+      displays: [],
+      kioskState: getKioskState(),
+    };
+  }
+
+  async function stopKioskProcess() {
+    const proc = activeKioskProc;
+    activeKioskProc = null;
+    kioskState = {
+      active: false,
+      pid: null,
+      displayId: null,
+      bounds: null,
+      url: null,
+      args: [],
+      startedAtMs: null,
+    };
+
+    if (proc && typeof proc.kill === "function") {
+      try {
+        proc.kill("SIGTERM");
+      } catch {
+        try {
+          proc.kill();
+        } catch {
+          // Process already exited
+        }
+      }
+    }
   }
 
   async function serveMediaFile(req, res, baseDir, rawFilePart) {
@@ -482,6 +1079,8 @@ export function createChgkServer({
       relPath = "index.html";
     } else if (decodedPath === "/projector" || decodedPath === "/projector/") {
       relPath = "projector.html";
+    } else if (decodedPath === "/obs-audio" || decodedPath === "/obs-audio/") {
+      relPath = "obs-audio.html";
     } else {
       relPath = decodedPath.replace(/^\/+/, "");
       if (!relPath) {
@@ -565,115 +1164,211 @@ export function createChgkServer({
     res.on("close", cleanup);
   }
 
-  function handlePostSync(req, res) {
+  async function handlePostSync(req, res) {
     if (req.method !== "POST") {
       sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" });
       return;
     }
 
-    const contentLengthHeader = req.headers["content-length"];
-    if (contentLengthHeader !== undefined) {
-      const declaredLen = Number(contentLengthHeader);
-      if (Number.isFinite(declaredLen) && declaredLen > MAX_SYNC_BODY_BYTES) {
-        req.resume();
-        sendJson(res, 413, { error: "Payload Too Large" });
-        return;
+    const parsed = await readJsonBody(req, res, MAX_SYNC_BODY_BYTES);
+    if (!parsed) {
+      return;
+    }
+
+    const snapshot = applySyncUpdate(parsed);
+    sendJson(res, 200, {
+      ok: true,
+      clients: sseClients.size,
+      wsClients: wsClients.size,
+      state: snapshot,
+    });
+  }
+
+  async function handlePostObsStatus(req, res) {
+    if (req.method !== "POST") {
+      sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" });
+      return;
+    }
+
+    const parsed = await readJsonBody(req, res, MAX_SYNC_BODY_BYTES);
+    if (!parsed) {
+      return;
+    }
+
+    const clientId =
+      typeof parsed.clientId === "string" && parsed.clientId.trim().length > 0
+        ? parsed.clientId.trim().slice(0, 128)
+        : "obs-http";
+
+    upsertObsClient(clientId, parsed, { transport: "http", socketRef: null });
+    const obsTelemetry = broadcastObsTelemetry();
+    sendJson(res, 200, { ok: true, obsTelemetry });
+  }
+
+  async function handleProjectorLaunch(req, res) {
+    if (req.method !== "POST") {
+      sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" });
+      return;
+    }
+
+    const body = await readJsonBody(req, res, MAX_SYNC_BODY_BYTES, { allowEmpty: true });
+    if (!body) {
+      return;
+    }
+
+    const hasCustomLauncher = typeof kioskLauncher === "function";
+    const browserExe = process.platform === "win32" ? findWindowsBrowserExecutable() : null;
+    const displayInfo = await detectDisplaysPayload();
+
+    if (!displayInfo.nativeKioskSupported || (!hasCustomLauncher && !browserExe)) {
+      sendJson(res, 200, {
+        ok: false,
+        fallbackToBrowser: true,
+        reason:
+          process.platform !== "win32"
+            ? "Native --app --kiosk launcher is supported on Windows; using browser popup fallback."
+            : "Chrome or Edge executable was not found; using browser popup fallback.",
+      });
+      return;
+    }
+
+    const bodyBounds = isPlainObject(body.bounds) ? body.bounds : null;
+    const bx = parseFiniteNumber(bodyBounds?.x);
+    const by = parseFiniteNumber(bodyBounds?.y);
+    const bw = parseFiniteNumber(bodyBounds?.width);
+    const bh = parseFiniteNumber(bodyBounds?.height);
+    const hasValidBodyBounds =
+      bx !== null && by !== null && bw !== null && bh !== null && bw > 0 && bh > 0;
+
+    const requestedDisplayId =
+      typeof body.displayId === "string" && body.displayId.trim().length > 0
+        ? body.displayId.trim()
+        : null;
+
+    const displays = displayInfo.displays ?? [];
+    const matchedDisplay = requestedDisplayId
+      ? displays.find((d) => d.id === requestedDisplayId) ?? null
+      : null;
+
+    let targetBounds;
+    let targetDisplayId;
+
+    if (hasValidBodyBounds) {
+      targetBounds = {
+        x: Math.round(bx),
+        y: Math.round(by),
+        width: Math.round(bw),
+        height: Math.round(bh),
+      };
+      targetDisplayId = matchedDisplay?.id ?? requestedDisplayId;
+    } else if (matchedDisplay) {
+      targetBounds = { ...matchedDisplay.bounds };
+      targetDisplayId = matchedDisplay.id;
+    } else {
+      const defaultDisplay = displays.find((d) => !d.isPrimary) ?? displays[0] ?? null;
+      if (defaultDisplay) {
+        targetBounds = { ...defaultDisplay.bounds };
+        targetDisplayId = defaultDisplay.id;
+      } else {
+        targetBounds = { x: 0, y: 0, width: 1920, height: 1080 };
+        targetDisplayId = requestedDisplayId;
       }
     }
 
-    const chunks = [];
-    let totalBytes = 0;
-    let settled = false;
+    await stopKioskProcess();
 
-    req.on("data", (chunk) => {
-      if (settled) {
-        return;
-      }
-      totalBytes += chunk.length;
-      if (totalBytes > MAX_SYNC_BODY_BYTES) {
-        settled = true;
-        chunks.length = 0;
-        req.resume();
-        sendJson(res, 413, { error: "Payload Too Large" });
-        return;
-      }
-      chunks.push(chunk);
-    });
+    const actualPort = getServerPort();
+    const url = `http://localhost:${actualPort}/projector.html?kiosk=1`;
+    const profileDir = path.join(os.tmpdir(), "chgk-projector-kiosk-profile");
+    const args = buildKioskArgs({ url, bounds: targetBounds, profileDir });
 
-    req.on("error", () => {
-      if (settled) {
-        return;
+    let proc;
+    try {
+      if (hasCustomLauncher) {
+        proc = await kioskLauncher({
+          url,
+          bounds: targetBounds,
+          displayId: targetDisplayId,
+          profileDir,
+          args,
+        });
+      } else {
+        proc = spawn(browserExe, args, {
+          stdio: "ignore",
+          windowsHide: false,
+        });
       }
-      settled = true;
-      if (!res.headersSent) {
-        sendJson(res, 400, { error: "Request Stream Error" });
-      }
-    });
-
-    req.on("end", () => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-
-      let parsed;
-      try {
-        parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-      } catch {
-        sendJson(res, 400, { error: "Invalid JSON payload" });
-        return;
-      }
-
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        sendJson(res, 400, { error: "Sync payload must be a JSON object" });
-        return;
-      }
-
-      if ("activeCueId" in parsed && (parsed.activeCueId === null || typeof parsed.activeCueId === "string")) {
-        syncState.activeCueId = parsed.activeCueId;
-      }
-      if (Array.isArray(parsed.fadingOutCueIds)) {
-        syncState.fadingOutCueIds = parsed.fadingOutCueIds.filter((id) => typeof id === "string");
-      }
-      if (typeof parsed.ceilingVideoId === "string" && parsed.ceilingVideoId.length > 0) {
-        syncState.ceilingVideoId = parsed.ceilingVideoId;
-      }
-      if (
-        "transition" in parsed &&
-        (parsed.transition === null || (typeof parsed.transition === "object" && !Array.isArray(parsed.transition)))
-      ) {
-        syncState.transition = parsed.transition;
-      }
-      if ("transitionSeq" in parsed && Number.isFinite(Number(parsed.transitionSeq))) {
-        syncState.transitionSeq = Number(parsed.transitionSeq);
-      }
-      if ("fadeDurationMs" in parsed && Number.isFinite(Number(parsed.fadeDurationMs))) {
-        syncState.fadeDurationMs = Number(parsed.fadeDurationMs);
-      }
-      if ("masterVolume" in parsed && Number.isFinite(Number(parsed.masterVolume))) {
-        syncState.masterVolume = Number(parsed.masterVolume);
-      }
-      if (parsed.score && typeof parsed.score === "object" && !Array.isArray(parsed.score)) {
-        if ("znatoki" in parsed.score && Number.isFinite(Number(parsed.score.znatoki))) {
-          syncState.score.znatoki = Number(parsed.score.znatoki);
-        }
-        if ("viewers" in parsed.score && Number.isFinite(Number(parsed.score.viewers))) {
-          syncState.score.viewers = Number(parsed.score.viewers);
-        }
-      }
-      if ("mediaVersion" in parsed && Number.isFinite(Number(parsed.mediaVersion))) {
-        syncState.mediaVersion = Number(parsed.mediaVersion);
-      }
-
-      syncState.updatedAtMs = Date.now();
-      const snapshot = getSyncState();
-      broadcastSse("sync", snapshot);
-
+    } catch (err) {
       sendJson(res, 200, {
-        ok: true,
-        clients: sseClients.size,
-        state: snapshot,
+        ok: false,
+        fallbackToBrowser: true,
+        reason: err?.message || "Failed to launch kiosk browser process.",
       });
+      return;
+    }
+
+    if (proc === false || proc === null) {
+      sendJson(res, 200, {
+        ok: false,
+        fallbackToBrowser: true,
+        reason: "Kiosk launcher declined launch; falling back to browser window.",
+      });
+      return;
+    }
+
+    activeKioskProc = proc;
+    kioskState = {
+      active: true,
+      pid: Number.isFinite(proc?.pid) ? proc.pid : null,
+      displayId: targetDisplayId,
+      bounds: { ...targetBounds },
+      url,
+      args: [...args],
+      startedAtMs: Date.now(),
+    };
+
+    if (typeof proc?.on === "function") {
+      const clearIfCurrent = () => {
+        if (activeKioskProc === proc) {
+          activeKioskProc = null;
+          kioskState = {
+            active: false,
+            pid: null,
+            displayId: null,
+            bounds: null,
+            url: null,
+            args: [],
+            startedAtMs: null,
+          };
+        }
+      };
+      proc.on("exit", clearIfCurrent);
+      proc.on("close", clearIfCurrent);
+      proc.on("error", clearIfCurrent);
+    }
+
+    sendJson(res, 200, {
+      ok: true,
+      mode: "native-kiosk",
+      kioskState: getKioskState(),
+    });
+  }
+
+  async function handleProjectorClose(req, res) {
+    if (req.method !== "POST") {
+      sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "POST" });
+      return;
+    }
+
+    const body = await readJsonBody(req, res, MAX_SYNC_BODY_BYTES, { allowEmpty: true });
+    if (!body) {
+      return;
+    }
+
+    await stopKioskProcess();
+    sendJson(res, 200, {
+      ok: true,
+      kioskState: getKioskState(),
     });
   }
 
@@ -713,7 +1408,41 @@ export function createChgkServer({
     }
 
     if (rawPath === "/api/sync") {
-      handlePostSync(req, res);
+      await handlePostSync(req, res);
+      return;
+    }
+
+    if (rawPath === "/api/obs-status") {
+      await handlePostObsStatus(req, res);
+      return;
+    }
+
+    if (rawPath === "/api/network") {
+      if (req.method !== "GET") {
+        sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET" });
+        return;
+      }
+      sendJson(res, 200, getNetworkInfo(), { "Cache-Control": "no-store" });
+      return;
+    }
+
+    if (rawPath === "/api/displays") {
+      if (req.method !== "GET") {
+        sendJson(res, 405, { error: "Method Not Allowed" }, { Allow: "GET" });
+        return;
+      }
+      const displaysPayload = await detectDisplaysPayload();
+      sendJson(res, 200, displaysPayload, { "Cache-Control": "no-store" });
+      return;
+    }
+
+    if (rawPath === "/api/projector/launch") {
+      await handleProjectorLaunch(req, res);
+      return;
+    }
+
+    if (rawPath === "/api/projector/close") {
+      await handleProjectorClose(req, res);
       return;
     }
 
@@ -749,11 +1478,352 @@ export function createChgkServer({
     });
   });
 
+  server.on("upgrade", (req, socket, head) => {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(req.url || "/", "http://localhost");
+    } catch {
+      socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    if (parsedUrl.pathname !== "/ws") {
+      socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    const upgradeHeader = String(req.headers.upgrade || "").toLowerCase();
+    const rawKey = req.headers["sec-websocket-key"];
+    const wsKey = typeof rawKey === "string" ? rawKey.trim() : "";
+
+    if (upgradeHeader !== "websocket" || !wsKey) {
+      socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    const acceptKey = crypto
+      .createHash("sha1")
+      .update(wsKey + WS_GUID)
+      .digest("base64");
+
+    const rawRole = parsedUrl.searchParams.get("role");
+    const role =
+      rawRole === "obs" || rawRole === "operator" || rawRole === "projector" ? rawRole : "unknown";
+    const rawClientId = parsedUrl.searchParams.get("clientId");
+    const clientId =
+      rawClientId && rawClientId.trim().length > 0 ? rawClientId.trim().slice(0, 128) : `ws-${++wsSeq}`;
+
+    try {
+      socket.write(
+        [
+          "HTTP/1.1 101 Switching Protocols",
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          `Sec-WebSocket-Accept: ${acceptKey}`,
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      socket.setNoDelay(true);
+    } catch {
+      socket.destroy();
+      return;
+    }
+
+    const wsClient = {
+      socket,
+      role,
+      clientId,
+      lastPongMs: Date.now(),
+      closed: false,
+      destroy() {
+        cleanup(true);
+      },
+    };
+
+    let rxBuf = head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
+    let fragOpcode = null;
+    let fragChunks = [];
+    let fragBytes = 0;
+
+    function cleanup(forceDestroy = false) {
+      if (!wsClient.closed) {
+        wsClient.closed = true;
+        wsClients.delete(wsClient);
+
+        let obsChanged = false;
+        for (const [key, entry] of [...obsClients.entries()]) {
+          if (entry.socket === wsClient) {
+            obsClients.delete(key);
+            obsChanged = true;
+          }
+        }
+        if (obsChanged) {
+          broadcastObsTelemetry();
+        }
+      }
+
+      if (forceDestroy && !socket.destroyed) {
+        socket.destroy();
+      }
+    }
+
+    function sendCloseAndFinish(code, reason = "") {
+      if (wsClient.closed) {
+        return;
+      }
+      if (!socket.destroyed && socket.writable) {
+        const reasonBuf = reason ? Buffer.from(reason, "utf8").subarray(0, 123) : Buffer.alloc(0);
+        const closePayload = Buffer.allocUnsafe(2 + reasonBuf.length);
+        closePayload.writeUInt16BE(code, 0);
+        if (reasonBuf.length > 0) {
+          reasonBuf.copy(closePayload, 2);
+        }
+        try {
+          socket.end(encodeWsFrame(0x8, closePayload));
+        } catch {
+          // Ignore write errors on closing socket
+        }
+      }
+      cleanup(true);
+    }
+
+    function handleTextMessage(text) {
+      let msg;
+      try {
+        msg = JSON.parse(text);
+      } catch {
+        return;
+      }
+      if (!isPlainObject(msg)) {
+        return;
+      }
+
+      if (msg.type === "OPERATOR_SYNC" && isPlainObject(msg.state)) {
+        applySyncUpdate(msg.state);
+      } else if (msg.type === "OBS_STATUS") {
+        const targetClientId =
+          typeof msg.clientId === "string" && msg.clientId.trim().length > 0
+            ? msg.clientId.trim().slice(0, 128)
+            : wsClient.clientId;
+        if (targetClientId !== wsClient.clientId && obsClients.get(wsClient.clientId)?.socket === wsClient) {
+          obsClients.delete(wsClient.clientId);
+        }
+        wsClient.clientId = targetClientId;
+        upsertObsClient(targetClientId, msg, { transport: "ws", socketRef: wsClient });
+        broadcastObsTelemetry();
+      } else if (msg.type === "PING") {
+        sendWsJson(wsClient, { type: "PONG", serverNowMs: Date.now() });
+      }
+    }
+
+    function processBuffer() {
+      if (rxBuf.length > MAX_WS_BUFFER_BYTES) {
+        sendCloseAndFinish(1009, "Buffer Too Large");
+        return;
+      }
+
+      while (rxBuf.length >= 2 && !wsClient.closed) {
+        const b0 = rxBuf[0];
+        const b1 = rxBuf[1];
+        const fin = (b0 & 0x80) !== 0;
+        const rsv = b0 & 0x70;
+        const opcode = b0 & 0x0f;
+        const masked = (b1 & 0x80) !== 0;
+        let payloadLen = b1 & 0x7f;
+
+        if (rsv !== 0 || !masked) {
+          sendCloseAndFinish(1002, "Protocol Error");
+          return;
+        }
+
+        let offset = 2;
+        if (payloadLen === 126) {
+          if (rxBuf.length < 4) {
+            break;
+          }
+          payloadLen = rxBuf.readUInt16BE(2);
+          offset = 4;
+        } else if (payloadLen === 127) {
+          if (rxBuf.length < 10) {
+            break;
+          }
+          const bigLen = rxBuf.readBigUInt64BE(2);
+          if (bigLen > BigInt(MAX_WS_PAYLOAD_BYTES)) {
+            sendCloseAndFinish(1009, "Message Too Big");
+            return;
+          }
+          payloadLen = Number(bigLen);
+          offset = 10;
+        }
+
+        if (payloadLen > MAX_WS_PAYLOAD_BYTES) {
+          sendCloseAndFinish(1009, "Message Too Big");
+          return;
+        }
+
+        if (opcode >= 0x8 && (!fin || payloadLen > 125)) {
+          sendCloseAndFinish(1002, "Invalid Control Frame");
+          return;
+        }
+
+        const totalFrameBytes = offset + 4 + payloadLen;
+        if (rxBuf.length < totalFrameBytes) {
+          break;
+        }
+
+        const maskKey = rxBuf.subarray(offset, offset + 4);
+        const maskedPayload = rxBuf.subarray(offset + 4, totalFrameBytes);
+        rxBuf = rxBuf.subarray(totalFrameBytes);
+
+        const payload = Buffer.allocUnsafe(payloadLen);
+        for (let i = 0; i < payloadLen; i += 1) {
+          payload[i] = maskedPayload[i] ^ maskKey[i & 3];
+        }
+
+        if (opcode === 0x8) {
+          const closeCode = payload.length >= 2 ? payload.readUInt16BE(0) : 1000;
+          const validCloseCode = closeCode >= 1000 && closeCode < 5000 ? closeCode : 1000;
+          if (!socket.destroyed && socket.writable) {
+            const reply = Buffer.allocUnsafe(2);
+            reply.writeUInt16BE(validCloseCode, 0);
+            try {
+              socket.end(encodeWsFrame(0x8, reply));
+            } catch {
+              // Ignore write error on closing
+            }
+          }
+          cleanup(false);
+          return;
+        }
+
+        if (opcode === 0x9) {
+          if (!socket.destroyed && socket.writable) {
+            try {
+              socket.write(encodeWsFrame(0xA, payload));
+            } catch {
+              cleanup(true);
+              return;
+            }
+          }
+          continue;
+        }
+
+        if (opcode === 0xA) {
+          wsClient.lastPongMs = Date.now();
+          continue;
+        }
+
+        if (opcode === 0x2) {
+          sendCloseAndFinish(1003, "Unsupported Binary Data");
+          return;
+        }
+
+        if (opcode === 0x1) {
+          if (fragOpcode !== null) {
+            sendCloseAndFinish(1002, "Expected Continuation Frame");
+            return;
+          }
+          if (fin) {
+            handleTextMessage(payload.toString("utf8"));
+          } else {
+            fragOpcode = 0x1;
+            fragChunks = [payload];
+            fragBytes = payload.length;
+          }
+          continue;
+        }
+
+        if (opcode === 0x0) {
+          if (fragOpcode === null) {
+            sendCloseAndFinish(1002, "Unexpected Continuation Frame");
+            return;
+          }
+          fragBytes += payload.length;
+          if (fragBytes > MAX_WS_PAYLOAD_BYTES) {
+            sendCloseAndFinish(1009, "Message Too Big");
+            return;
+          }
+          fragChunks.push(payload);
+          if (fin) {
+            const combined = Buffer.concat(fragChunks, fragBytes);
+            fragOpcode = null;
+            fragChunks = [];
+            fragBytes = 0;
+            handleTextMessage(combined.toString("utf8"));
+          }
+          continue;
+        }
+
+        sendCloseAndFinish(1002, "Unsupported Opcode");
+        return;
+      }
+    }
+
+    socket.on("data", (chunk) => {
+      if (wsClient.closed) {
+        return;
+      }
+      if (rxBuf.length + chunk.length > MAX_WS_BUFFER_BYTES) {
+        sendCloseAndFinish(1009, "Buffer Too Large");
+        return;
+      }
+      rxBuf = rxBuf.length === 0 ? Buffer.from(chunk) : Buffer.concat([rxBuf, chunk]);
+      processBuffer();
+    });
+
+    socket.on("close", () => cleanup(false));
+    socket.on("error", () => cleanup(true));
+
+    wsClients.add(wsClient);
+
+    if (role === "obs") {
+      upsertObsClient(
+        clientId,
+        { userAgent: String(req.headers["user-agent"] || "") },
+        { transport: "ws", socketRef: wsClient },
+      );
+    }
+
+    sendWsJson(wsClient, {
+      type: "WELCOME",
+      serverNowMs: Date.now(),
+      state: getSyncState(),
+      obsTelemetry: getObsTelemetry(),
+      network: getNetworkInfo(),
+    });
+
+    if (role === "obs") {
+      broadcastObsTelemetry();
+    }
+
+    if (rxBuf.length > 0) {
+      processBuffer();
+    }
+  });
+
   async function close() {
     if (keepAliveTimer) {
       clearInterval(keepAliveTimer);
       keepAliveTimer = null;
     }
+
+    await stopKioskProcess();
+
+    for (const wsClient of [...wsClients]) {
+      wsClient.closed = true;
+      try {
+        wsClient.socket.destroy();
+      } catch {
+        // Ignore already-closed sockets
+      }
+    }
+    wsClients.clear();
+    obsClients.clear();
+
     for (const clientRes of [...sseClients]) {
       try {
         clientRes.end();
@@ -786,6 +1856,9 @@ export function createChgkServer({
     server,
     scanMediaCatalog,
     getSyncState,
+    getObsTelemetry,
+    getNetworkInfo,
+    getKioskState,
     close,
   };
 }
@@ -843,12 +1916,20 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     console.log(`  Пульт оператора: http://localhost:${actualPort}`);
     console.log(`  Экран проектора: http://localhost:${actualPort}/projector.html`);
     if (lanIps.length > 0) {
+      console.log(`  OBS Browser Source: http://${lanIps[0]}:${actualPort}/obs-audio.html`);
+      console.log(`  OBS Fallback URL:   http://localhost:${actualPort}/obs-audio.html`);
       console.log("  Доступ по локальной сети (LAN / OBS / второй ПК):");
       for (const ip of lanIps) {
         console.log(`    - Пульт:    http://${ip}:${actualPort}`);
         console.log(`    - Проектор: http://${ip}:${actualPort}/projector.html`);
+        console.log(`    - OBS Звук: http://${ip}:${actualPort}/obs-audio.html`);
       }
+    } else {
+      console.log(`  OBS Browser Source: http://localhost:${actualPort}/obs-audio.html`);
     }
+    console.log("  Памятка OBS Browser Source:");
+    console.log("    * Control audio via OBS = ON");
+    console.log("    * Shutdown source when not visible = OFF");
     console.log("  Для остановки нажмите Ctrl+C");
     console.log("=========================================================");
   });

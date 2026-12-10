@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ЧГК · OBS Browser Source Audio Bridge</title>
+  <style>
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      background: transparent !important;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      width: 100vw;
+      height: 100vh;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      color: #f8fafc;
+      user-select: none;
+    }
+
+    #obs-debug-hud {
+      display: none;
+      position: fixed;
+      left: 16px;
+      bottom: 16px;
+      z-index: 20;
+      align-items: center;
+      gap: 12px;
+      padding: 8px 14px;
+      border-radius: 999px;
+      background: rgba(10, 13, 20, 0.88);
+      border: 1px solid rgba(229, 184, 75, 0.45);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+      font-size: 12px;
+      line-height: 1.25;
+      white-space: nowrap;
+    }
+
+    #obs-debug-hud.is-visible {
+      display: inline-flex;
+    }
+
+    .obs-hud-sep {
+      width: 1px;
+      height: 14px;
+      background: rgba(148, 163, 184, 0.32);
+    }
+
+    #obs-conn-status {
+      font-weight: 700;
+      color: #f59e0b;
+    }
+
+    #obs-conn-status.is-connected {
+      color: #34d399;
+    }
+
+    #obs-cache-status {
+      color: #cbd5e1;
+      font-variant-numeric: tabular-nums;
+    }
+
+    #obs-active-cue {
+      color: #e5b84b;
+      font-weight: 700;
+      max-width: 280px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    #obs-unlock-banner {
+      display: none;
+      position: fixed;
+      top: 16px;
+      left: 16px;
+      z-index: 30;
+      appearance: none;
+      border: 1px solid rgba(245, 158, 11, 0.7);
+      background: rgba(17, 24, 39, 0.92);
+      color: #fde68a;
+      border-radius: 10px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+    }
+
+    #obs-unlock-banner.is-visible {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div id="obs-debug-hud" role="status" aria-live="polite">
+    <span id="obs-conn-status">○ Подключение...</span>
+    <span class="obs-hud-sep" aria-hidden="true"></span>
+    <span id="obs-cache-status">RAM кэш: 0/0</span>
+    <span class="obs-hud-sep" aria-hidden="true"></span>
+    <span id="obs-active-cue">Ожидание сигнала</span>
+  </div>
+
+  <button id="obs-unlock-banner" type="button" hidden>
+    🔊 Кликните для разблокировки звука (вне OBS)
+  </button>
+
+  <script type="module" src="/js/obs-audio-app.js"></script>
+</body>
+</html>

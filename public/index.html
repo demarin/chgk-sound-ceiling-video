@@ -18,6 +18,8 @@
           <span id="audio-status-badge" class="status-badge is-standby">Аудио: Ожидает клика</span>
           <span id="media-count-badge" class="status-badge">Медиафайлы: 0 аудио / 0 видео</span>
           <button id="btn-refresh-media" type="button" class="btn-subtle">↻ Обновить media/</button>
+          <span id="obs-status-badge" class="status-badge">OBS: Ожидание</span>
+          <button id="btn-copy-obs-url" type="button" class="btn-subtle" title="Скопировать ссылку для OBS Browser Source">📋 Ссылка для OBS</button>
         </div>
       </div>
 
@@ -77,7 +79,10 @@
       </label>
 
       <div class="master-actions">
+        <select id="select-projector-display" class="projector-display-select" aria-label="Экран для вывода проектора"></select>
+        <button id="btn-detect-displays" type="button" class="btn-subtle" title="Обновить список экранов">↻ Экраны</button>
         <button id="btn-open-projector" type="button" class="btn-projector">ОТКРЫТЬ ОКНО ПРОЕКТОРА</button>
+        <button id="btn-close-projector" type="button" class="btn-subtle btn-close-projector" hidden>✕ Закрыть</button>
         <button id="btn-panic-stop" type="button" class="btn-panic">ЗАТУХАНИЕ / СТОП ВСЁ (Esc)</button>
       </div>
     </div>

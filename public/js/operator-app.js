@@ -16,14 +16,32 @@ const CEILING_CHANGING_COMMANDS = new Set([
   "PANIC_FADE_ALL",
 ]);
 
+const WS_RECONNECT_DELAYS_MS = [500, 1000, 2000, 4000];
+
 export class ScreenTargetController {
   #projectorWindow = null;
   #url;
   #targetName;
+  #displays = [];
+  #selectedDisplayId = null;
+  #nativeKioskSupported = false;
+  #kioskActive = false;
+  #screenDetailedById = new Map();
+  #onStateChange;
 
-  constructor({ url = "/projector.html", targetName = "chgk-projector" } = {}) {
+  constructor({ url = "/projector.html", targetName = "chgk-projector", onStateChange = null } = {}) {
     this.#url = url;
     this.#targetName = targetName;
+    this.#onStateChange = typeof onStateChange === "function" ? onStateChange : null;
+  }
+
+  #notifyChange() {
+    this.#onStateChange?.({
+      displays: this.getDisplays(),
+      selectedDisplay: this.getSelectedDisplay(),
+      nativeKioskSupported: this.#nativeKioskSupported,
+      isOpen: this.isOpen(),
+    });
   }
 
   getWindow() {
@@ -34,7 +52,189 @@ export class ScreenTargetController {
     return null;
   }
 
-  async openProjector() {
+  getDisplays() {
+    return this.#displays.map((d) => ({ ...d, bounds: { ...d.bounds } }));
+  }
+
+  setSelectedDisplay(id) {
+    if (id === null || id === undefined || id === "") {
+      this.#selectedDisplayId = null;
+      this.#notifyChange();
+      return null;
+    }
+    const found = this.#displays.find((d) => d.id === id) ?? null;
+    if (found) {
+      this.#selectedDisplayId = found.id;
+    }
+    this.#notifyChange();
+    return this.getSelectedDisplay();
+  }
+
+  getSelectedDisplay() {
+    if (this.#displays.length === 0) {
+      return null;
+    }
+    const match = this.#displays.find((d) => d.id === this.#selectedDisplayId);
+    return match ?? this.#displays[0];
+  }
+
+  isOpen() {
+    return Boolean(this.#kioskActive || this.getWindow());
+  }
+
+  async detectDisplays({ requestBrowserPermission = false } = {}) {
+    let nativeDisplays = [];
+    this.#screenDetailedById.clear();
+
+    if (typeof globalThis.fetch === "function") {
+      try {
+        const res = await fetch("/api/displays", { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          this.#nativeKioskSupported = Boolean(data.nativeKioskSupported);
+          this.#kioskActive = Boolean(data.kioskState?.active);
+          if (Array.isArray(data.displays)) {
+            nativeDisplays = data.displays.map((d) => ({
+              ...d,
+              bounds: { ...d.bounds },
+              source: d.source || "native",
+            }));
+          }
+        }
+      } catch {
+        // Continue to browser screen details fallback
+      }
+    }
+
+    let browserScreens = [];
+    const getScreenDetailsFn = globalThis.window?.getScreenDetails;
+    if (typeof getScreenDetailsFn === "function") {
+      let canQuery = Boolean(requestBrowserPermission);
+      if (!canQuery && typeof globalThis.navigator?.permissions?.query === "function") {
+        try {
+          const perm = await globalThis.navigator.permissions.query({ name: "window-management" });
+          canQuery = perm?.state === "granted";
+        } catch {
+          canQuery = false;
+        }
+      }
+
+      if (canQuery) {
+        try {
+          const details = await getScreenDetailsFn.call(globalThis.window);
+          if (Array.isArray(details?.screens)) {
+            browserScreens = details.screens;
+          }
+        } catch {
+          // Permission denied or unavailable
+        }
+      }
+    }
+
+    if (nativeDisplays.length > 0) {
+      for (const nd of nativeDisplays) {
+        const matchedScreen = browserScreens.find((s) => {
+          const sx = Number.isFinite(s.left) ? s.left : (s.availLeft ?? 0);
+          const sy = Number.isFinite(s.top) ? s.top : (s.availTop ?? 0);
+          return Math.abs(nd.bounds.x - sx) <= 24 && Math.abs(nd.bounds.y - sy) <= 24;
+        });
+        if (matchedScreen) {
+          this.#screenDetailedById.set(nd.id, matchedScreen);
+        }
+      }
+      this.#displays = nativeDisplays;
+    } else if (browserScreens.length > 0) {
+      this.#displays = browserScreens.map((s, idx) => {
+        const x = Number.isFinite(s.left) ? s.left : (s.availLeft ?? 0);
+        const y = Number.isFinite(s.top) ? s.top : (s.availTop ?? 0);
+        const width = Number.isFinite(s.width) && s.width > 0 ? s.width : (s.availWidth ?? 1280);
+        const height = Number.isFinite(s.height) && s.height > 0 ? s.height : (s.availHeight ?? 720);
+        const availX = Number.isFinite(s.availLeft) ? s.availLeft : x;
+        const availY = Number.isFinite(s.availTop) ? s.availTop : y;
+        const availW = Number.isFinite(s.availWidth) && s.availWidth > 0 ? s.availWidth : width;
+        const availH = Number.isFinite(s.availHeight) && s.availHeight > 0 ? s.availHeight : height;
+        const isPrimary = Boolean(s.isPrimary);
+        const id = `browser-screen-${idx + 1}`;
+        const baseName = typeof s.label === "string" && s.label.trim() ? s.label.trim() : `Экран ${idx + 1}`;
+        const label = `${baseName} (${Math.round(width)}\u00d7${Math.round(height)}${isPrimary ? ", Основной" : ", Внешний"})`;
+
+        this.#screenDetailedById.set(id, s);
+        return {
+          id,
+          label,
+          isPrimary,
+          bounds: {
+            x: Math.round(x),
+            y: Math.round(y),
+            width: Math.round(width),
+            height: Math.round(height),
+          },
+          popupBounds: {
+            x: Math.round(availX),
+            y: Math.round(availY),
+            width: Math.round(availW),
+            height: Math.round(availH),
+          },
+          source: "browser",
+        };
+      });
+    } else {
+      this.#displays = [];
+    }
+
+    const stillExists = this.#displays.some((d) => d.id === this.#selectedDisplayId);
+    if (!stillExists) {
+      const firstExternal = this.#displays.find((d) => !d.isPrimary);
+      this.#selectedDisplayId = (firstExternal ?? this.#displays[0])?.id ?? null;
+    }
+
+    this.#notifyChange();
+    return {
+      displays: this.getDisplays(),
+      selectedDisplay: this.getSelectedDisplay(),
+      nativeKioskSupported: this.#nativeKioskSupported,
+      kioskActive: this.#kioskActive,
+    };
+  }
+
+  async openProjector({ displayId } = {}) {
+    if (displayId !== undefined) {
+      this.setSelectedDisplay(displayId);
+    }
+    const target = this.getSelectedDisplay();
+
+    if (this.#nativeKioskSupported && typeof globalThis.fetch === "function") {
+      try {
+        const res = await fetch("/api/projector/launch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            displayId: target?.id ?? undefined,
+            bounds: target?.bounds ?? undefined,
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.ok && data.mode === "native-kiosk") {
+            this.#kioskActive = true;
+            this.#notifyChange();
+            return {
+              mode: "native-kiosk",
+              kioskState: data.kioskState,
+              windowRef: null,
+              reused: false,
+              placement: "native-kiosk",
+            };
+          }
+          if (data?.fallbackToBrowser) {
+            this.#nativeKioskSupported = false;
+          }
+        }
+      } catch {
+        // Fall through smoothly to browser popup/fullscreen
+      }
+    }
+
     const existing = this.getWindow();
     if (existing) {
       try {
@@ -42,14 +242,20 @@ export class ScreenTargetController {
       } catch {
         // Ignore focus restriction
       }
+      this.#notifyChange();
       return { windowRef: existing, reused: true, placement: "existing" };
     }
 
     const defaultFeatures = "popup,width=1280,height=720";
     let features = defaultFeatures;
     let placement = "default";
+    let screenDetailed = target ? this.#screenDetailedById.get(target.id) ?? null : null;
 
-    if (typeof globalThis.window?.getScreenDetails === "function") {
+    if (target?.bounds) {
+      const b = target.popupBounds ?? target.bounds;
+      features = `popup,left=${Math.round(b.x)},top=${Math.round(b.y)},width=${Math.round(b.width)},height=${Math.round(b.height)}`;
+      placement = target.isPrimary ? "primary-screen" : "external-screen";
+    } else if (typeof globalThis.window?.getScreenDetails === "function") {
       try {
         const details = await globalThis.window.getScreenDetails();
         const screens = Array.isArray(details?.screens) ? details.screens : [];
@@ -58,6 +264,7 @@ export class ScreenTargetController {
           screens.find((screen) => !screen.isPrimary);
 
         if (external) {
+          screenDetailed = external;
           const left = Number.isFinite(external.availLeft) ? external.availLeft : external.left ?? 0;
           const top = Number.isFinite(external.availTop) ? external.availTop : external.top ?? 0;
           const width = Number.isFinite(external.availWidth)
@@ -87,9 +294,53 @@ export class ScreenTargetController {
       } catch {
         // Ignore focus restriction
       }
+      if (screenDetailed) {
+        const tryRequestFullscreen = () => {
+          try {
+            const reqFs = win.document?.documentElement?.requestFullscreen;
+            if (typeof reqFs === "function") {
+              Promise.resolve(reqFs.call(win.document.documentElement, { screen: screenDetailed })).catch(
+                () => {},
+              );
+            }
+          } catch {
+            // Ignore cross-window fullscreen restriction
+          }
+        };
+        win.addEventListener?.("load", tryRequestFullscreen, { once: true });
+      }
     }
 
+    this.#notifyChange();
     return { windowRef: win, reused: false, placement };
+  }
+
+  async closeProjector() {
+    if (this.#kioskActive && typeof globalThis.fetch === "function") {
+      try {
+        await fetch("/api/projector/close", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+      } catch {
+        // Ignore network error during close
+      }
+      this.#kioskActive = false;
+    }
+
+    const win = this.getWindow();
+    if (win) {
+      try {
+        win.close();
+      } catch {
+        // Ignore close restrictions
+      }
+      this.#projectorWindow = null;
+    }
+
+    this.#notifyChange();
+    return { ok: true, isOpen: this.isOpen() };
   }
 }
 
@@ -214,6 +465,8 @@ function initOperatorApp() {
   const audioStatusBadge = document.getElementById("audio-status-badge");
   const mediaCountBadge = document.getElementById("media-count-badge");
   const btnRefreshMedia = document.getElementById("btn-refresh-media");
+  const obsStatusBadge = document.getElementById("obs-status-badge");
+  const btnCopyObsUrl = document.getElementById("btn-copy-obs-url");
 
   const nowPlayingTitle = document.getElementById("now-playing-title");
   const nowPlayingSubtitle = document.getElementById("now-playing-subtitle");
@@ -234,7 +487,10 @@ function initOperatorApp() {
   const sliderFadeDuration = document.getElementById("slider-fade-duration");
   const labelFadeDuration = document.getElementById("label-fade-duration");
   const toggleHotkeys = document.getElementById("toggle-hotkeys");
+  const selectProjectorDisplay = document.getElementById("select-projector-display");
+  const btnDetectDisplays = document.getElementById("btn-detect-displays");
   const btnOpenProjector = document.getElementById("btn-open-projector");
+  const btnCloseProjector = document.getElementById("btn-close-projector");
   const btnPanicStop = document.getElementById("btn-panic-stop");
 
   const sessionId =
@@ -249,8 +505,56 @@ function initOperatorApp() {
   let mediaVersion = 0;
   let lastCommand = null;
   let syncPostChain = Promise.resolve();
+  let operatorWs = null;
+  let wsReconnectTimer = null;
+  let wsBackoffIdx = 0;
+  let pageDisposed = false;
+  let obsAudioCopyUrl = `${globalThis.location?.origin ?? ""}/obs-audio.html`;
+  let copyFlashTimer = null;
+  let volumeSyncTimer = null;
 
-  const screenTarget = new ScreenTargetController();
+  let lastRenderedDisplaysKey = null;
+
+  function renderDisplaySelectorState() {
+    if (selectProjectorDisplay) {
+      const displays = screenTarget.getDisplays();
+      const selected = screenTarget.getSelectedDisplay();
+      const nextKey = displays.map((d) => `${d.id}:${d.label}`).join("|");
+
+      if (nextKey !== lastRenderedDisplaysKey) {
+        lastRenderedDisplaysKey = nextKey;
+        selectProjectorDisplay.innerHTML = "";
+
+        if (displays.length === 0) {
+          const opt = document.createElement("option");
+          opt.value = "";
+          opt.textContent = "Экран: Авто (Окно браузера)";
+          selectProjectorDisplay.appendChild(opt);
+        } else {
+          for (const d of displays) {
+            const opt = document.createElement("option");
+            opt.value = d.id;
+            opt.textContent = d.label;
+            selectProjectorDisplay.appendChild(opt);
+          }
+        }
+      }
+
+      if (selected?.id) {
+        selectProjectorDisplay.value = selected.id;
+      }
+    }
+
+    if (btnCloseProjector) {
+      btnCloseProjector.hidden = !screenTarget.isOpen();
+    }
+  }
+
+  const screenTarget = new ScreenTargetController({
+    onStateChange: () => {
+      renderDisplaySelectorState();
+    },
+  });
   const previewVideoEngine = new ChgkVideoEngine(previewStageEl, { isPreview: true });
 
   const controller = new TransitionController({
@@ -309,6 +613,80 @@ function initOperatorApp() {
     };
   }
 
+  function updateObsStatusBadge(obsTelemetry) {
+    if (!obsStatusBadge) {
+      return;
+    }
+    const count = Number(obsTelemetry?.connectedCount) || 0;
+    if (count > 0) {
+      const preloaded = Number(obsTelemetry?.preloadedCount) || 0;
+      const total = Number(obsTelemetry?.totalAudioFiles) || 0;
+      obsStatusBadge.textContent = `● OBS: Подключён (Кэш ${preloaded}/${total})`;
+      obsStatusBadge.classList.add("is-ready");
+      obsStatusBadge.classList.remove("is-standby");
+    } else {
+      obsStatusBadge.textContent = "OBS: Ожидание";
+      obsStatusBadge.classList.remove("is-ready", "is-standby");
+    }
+  }
+
+  function applyNetworkInfo(network) {
+    if (!network || typeof network !== "object") {
+      return;
+    }
+    const preferredUrl =
+      (Array.isArray(network.obsAudioUrls) && network.obsAudioUrls[0]) ||
+      network.fallbackObsUrl ||
+      null;
+    if (preferredUrl) {
+      obsAudioCopyUrl = preferredUrl;
+      if (btnCopyObsUrl) {
+        btnCopyObsUrl.title = `Скопировать ссылку для OBS Browser Source: ${preferredUrl}`;
+      }
+    }
+    if (network.obsTelemetry) {
+      updateObsStatusBadge(network.obsTelemetry);
+    }
+  }
+
+  async function refreshNetworkInfo() {
+    try {
+      const res = await fetch("/api/network", { cache: "no-store" });
+      if (!res.ok) {
+        return;
+      }
+      const data = await res.json();
+      applyNetworkInfo(data);
+    } catch {
+      // Keep default URL on network error
+    }
+  }
+
+  async function copyTextToClipboard(text) {
+    if (globalThis.navigator?.clipboard?.writeText) {
+      try {
+        await globalThis.navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fall through to textarea copy fallback
+      }
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      const copied = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return copied;
+    } catch {
+      return false;
+    }
+  }
+
   function postServerSync(state) {
     syncPostChain = syncPostChain
       .then(() =>
@@ -326,7 +704,94 @@ function initOperatorApp() {
   function publishSyncState(cmd = lastCommand, snapshot = controller.getSnapshot()) {
     const state = buildSyncPayload(cmd, snapshot);
     channel?.postMessage({ type: "SYNC_STATE", state });
+    if (operatorWs && operatorWs.readyState === WebSocket.OPEN) {
+      try {
+        operatorWs.send(JSON.stringify({ type: "OPERATOR_SYNC", state }));
+        return;
+      } catch {
+        // Fall back to HTTP POST /api/sync
+      }
+    }
     postServerSync(state);
+  }
+
+  function scheduleOperatorWsReconnect() {
+    if (pageDisposed || wsReconnectTimer !== null) {
+      return;
+    }
+    const delay = WS_RECONNECT_DELAYS_MS[Math.min(wsBackoffIdx, WS_RECONNECT_DELAYS_MS.length - 1)];
+    wsBackoffIdx = Math.min(wsBackoffIdx + 1, WS_RECONNECT_DELAYS_MS.length - 1);
+    wsReconnectTimer = setTimeout(() => {
+      wsReconnectTimer = null;
+      connectOperatorWebSocket();
+    }, delay);
+  }
+
+  function connectOperatorWebSocket() {
+    if (pageDisposed || typeof globalThis.WebSocket !== "function") {
+      return;
+    }
+    const proto = globalThis.location?.protocol === "https:" ? "wss:" : "ws:";
+    const host = globalThis.location?.host ?? "localhost:3000";
+    const wsUrl = `${proto}//${host}/ws?role=operator&clientId=${encodeURIComponent(sessionId)}`;
+
+    try {
+      operatorWs = new WebSocket(wsUrl);
+    } catch {
+      scheduleOperatorWsReconnect();
+      return;
+    }
+
+    const socketRef = operatorWs;
+
+    socketRef.addEventListener("open", () => {
+      if (pageDisposed || operatorWs !== socketRef) {
+        return;
+      }
+      wsBackoffIdx = 0;
+      const state = buildSyncPayload(lastCommand, controller.getSnapshot());
+      try {
+        socketRef.send(JSON.stringify({ type: "OPERATOR_SYNC", state }));
+      } catch {
+        // Ignore send errors on closing socket
+      }
+    });
+
+    socketRef.addEventListener("message", (event) => {
+      if (pageDisposed || operatorWs !== socketRef) {
+        return;
+      }
+      let msg;
+      try {
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== "object") {
+        return;
+      }
+      if (msg.type === "WELCOME") {
+        if (msg.obsTelemetry) {
+          updateObsStatusBadge(msg.obsTelemetry);
+        }
+        if (msg.network) {
+          applyNetworkInfo(msg.network);
+        }
+      } else if (msg.type === "OBS_TELEMETRY") {
+        updateObsStatusBadge(msg.obsTelemetry);
+      }
+    });
+
+    socketRef.addEventListener("close", () => {
+      if (operatorWs === socketRef) {
+        operatorWs = null;
+        scheduleOperatorWsReconnect();
+      }
+    });
+
+    socketRef.addEventListener("error", () => {
+      // Close event handles reconnect scheduling
+    });
   }
 
   function renderCueCards() {
@@ -560,8 +1025,18 @@ function initOperatorApp() {
       labelMasterVolume.textContent = `${Math.round(masterVolume * 100)}%`;
     }
     audioEngine.setMasterVolume(masterVolume);
+    if (volumeSyncTimer === null) {
+      volumeSyncTimer = setTimeout(() => {
+        volumeSyncTimer = null;
+        publishSyncState(lastCommand, controller.getSnapshot());
+      }, 50);
+    }
   });
   sliderMasterVolume?.addEventListener("change", () => {
+    if (volumeSyncTimer !== null) {
+      clearTimeout(volumeSyncTimer);
+      volumeSyncTimer = null;
+    }
     publishSyncState(lastCommand, controller.getSnapshot());
   });
 
@@ -577,9 +1052,43 @@ function initOperatorApp() {
     void refreshMediaCatalog({ broadcast: true });
   });
 
+  btnCopyObsUrl?.addEventListener("click", () => {
+    void copyTextToClipboard(obsAudioCopyUrl).then(() => {
+      if (!btnCopyObsUrl) {
+        return;
+      }
+      btnCopyObsUrl.textContent = `✓ Скопировано: ${obsAudioCopyUrl}`;
+      if (copyFlashTimer !== null) {
+        clearTimeout(copyFlashTimer);
+      }
+      copyFlashTimer = setTimeout(() => {
+        copyFlashTimer = null;
+        if (btnCopyObsUrl) {
+          btnCopyObsUrl.textContent = "📋 Ссылка для OBS";
+        }
+      }, 2500);
+    });
+  });
+
+  selectProjectorDisplay?.addEventListener("change", () => {
+    screenTarget.setSelectedDisplay(selectProjectorDisplay.value);
+  });
+
+  btnDetectDisplays?.addEventListener("click", () => {
+    void screenTarget.detectDisplays({ requestBrowserPermission: true });
+  });
+
   btnOpenProjector?.addEventListener("click", () => {
     void unlockAudio();
-    void screenTarget.openProjector();
+    void screenTarget.openProjector().then(() => {
+      renderDisplaySelectorState();
+    });
+  });
+
+  btnCloseProjector?.addEventListener("click", () => {
+    void screenTarget.closeProjector().then(() => {
+      renderDisplaySelectorState();
+    });
   });
 
   btnPanicStop?.addEventListener("click", () => {
@@ -634,7 +1143,15 @@ function initOperatorApp() {
   // Telemetry & progress RAF loop
   let telemetryRafId = null;
 
+  let lastShownCloseBtn = false;
+
   function tickTelemetry() {
+    const isProjectorOpen = screenTarget.isOpen();
+    if (btnCloseProjector && isProjectorOpen !== lastShownCloseBtn) {
+      lastShownCloseBtn = isProjectorOpen;
+      btnCloseProjector.hidden = !isProjectorOpen;
+    }
+
     const snapshot = controller.getSnapshot();
     if (snapshot.activeCueId) {
       const cue = getCueById(snapshot.activeCueId);
@@ -681,6 +1198,11 @@ function initOperatorApp() {
   renderCueCards();
   updateCardStates(controller.getSnapshot());
   updateAudioStatusBadge();
+  updateObsStatusBadge(null);
+  renderDisplaySelectorState();
+  connectOperatorWebSocket();
+  void refreshNetworkInfo();
+  void screenTarget.detectDisplays({ requestBrowserPermission: false });
   void refreshMediaCatalog({ broadcast: false }).then(() => {
     publishSyncState(lastCommand, controller.getSnapshot());
   });
@@ -690,8 +1212,26 @@ function initOperatorApp() {
   }
 
   window.addEventListener("pagehide", () => {
+    pageDisposed = true;
     if (telemetryRafId !== null && typeof globalThis.cancelAnimationFrame === "function") {
       globalThis.cancelAnimationFrame(telemetryRafId);
+    }
+    if (wsReconnectTimer !== null) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
+    if (copyFlashTimer !== null) {
+      clearTimeout(copyFlashTimer);
+      copyFlashTimer = null;
+    }
+    if (volumeSyncTimer !== null) {
+      clearTimeout(volumeSyncTimer);
+      volumeSyncTimer = null;
+    }
+    try {
+      operatorWs?.close();
+    } catch {
+      // Ignore WS close errors
     }
     channel?.close();
     audioEngine.dispose();
