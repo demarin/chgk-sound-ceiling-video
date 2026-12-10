@@ -22,6 +22,6 @@
     "win_znatoki": { "audio": "chgk2_end.mp3", "video": "win_znatoki.mp4" },
     "win_viewers": { "audio": "ending.mp3", "video": "win_viewers.mp4" },
     "crystal_owl": { "audio": "chgk2_owl.mp3", "video": "crystal_owl.mp4" },
-    "credits_macabre": { "audio": "chgk2_end.mp3", "video": "credits_macabre.mp4" }
+    "credits_macabre": { "video": "credits_macabre.mp4" }
   }
 }

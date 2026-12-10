@@ -1089,6 +1089,22 @@ export const SYNTH_PRESETS = Object.freeze({
   },
 });
 
+const PRIORITY_PRELOAD_ORDER = [
+  "gong",
+  "volchok",
+  "minute_60",
+  "blitz_20",
+  "black_box",
+  "correct_1",
+  "correct_2",
+  "correct_3",
+  "correct_4",
+  "wrong_1",
+  "wrong_2",
+  "wrong_3",
+];
+const PRIORITY_RANK = new Map(PRIORITY_PRELOAD_ORDER.map((id, idx) => [id, idx]));
+
 export class ChgkAudioEngine {
   #onNaturalEnd;
   #onFadeComplete;
@@ -1096,6 +1112,9 @@ export class ChgkAudioEngine {
   #masterVolume;
   #ctx = null;
   #masterGain = null;
+  #keepAliveOsc = null;
+  #keepAliveGain = null;
+  #stateChangeHandler = null;
   #mediaMap = { cues: {}, idleVideoUrl: null, counts: null };
   #decodedBuffers = new Map();
   #preloadStats = { preloadedCount: 0, totalAudioFiles: 0, loading: false };
@@ -1129,6 +1148,10 @@ export class ChgkAudioEngine {
     return this.#ctx?.state === "running";
   }
 
+  isKeepAliveActive() {
+    return Boolean(this.#keepAliveOsc && !this.#disposed && this.#ctx?.state === "running");
+  }
+
   getPreloadStats() {
     return { ...this.#preloadStats };
   }
@@ -1152,6 +1175,25 @@ export class ChgkAudioEngine {
     }
   }
 
+  #ensureKeepAlivePilot() {
+    if (this.#disposed || !this.#ctx || this.#ctx.state !== "running" || this.#keepAliveOsc) {
+      return;
+    }
+    if (typeof this.#ctx.createOscillator !== "function" || typeof this.#ctx.createGain !== "function") {
+      return;
+    }
+    const osc = this.#ctx.createOscillator();
+    const gain = this.#ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(20, this.#ctx.currentTime);
+    gain.gain.setValueAtTime(0.000015, this.#ctx.currentTime);
+    osc.connect(gain);
+    gain.connect(this.#ctx.destination);
+    osc.start(this.#ctx.currentTime);
+    this.#keepAliveOsc = osc;
+    this.#keepAliveGain = gain;
+  }
+
   #ensureContext() {
     if (this.#disposed) {
       return null;
@@ -1161,10 +1203,25 @@ export class ChgkAudioEngine {
       if (typeof AudioCtx !== "function") {
         return null;
       }
-      this.#ctx = new AudioCtx();
+      try {
+        this.#ctx = new AudioCtx({ latencyHint: "interactive" });
+      } catch {
+        this.#ctx = new AudioCtx();
+      }
       this.#masterGain = this.#ctx.createGain();
       this.#masterGain.gain.setValueAtTime(this.#masterVolume, this.#ctx.currentTime);
       this.#masterGain.connect(this.#ctx.destination);
+      if (typeof this.#ctx.addEventListener === "function") {
+        this.#stateChangeHandler = () => {
+          if (this.#ctx?.state === "running") {
+            this.#ensureKeepAlivePilot();
+          }
+        };
+        this.#ctx.addEventListener("statechange", this.#stateChangeHandler);
+      }
+      if (this.#ctx.state === "running") {
+        this.#ensureKeepAlivePilot();
+      }
     }
     return this.#ctx;
   }
@@ -1180,6 +1237,9 @@ export class ChgkAudioEngine {
       } catch {
         // Browsers reject resume outside user gesture; keep waiting for next click
       }
+    }
+    if (ctx.state === "running") {
+      this.#ensureKeepAlivePilot();
     }
     return this.isUnlocked();
   }
@@ -1231,7 +1291,7 @@ export class ChgkAudioEngine {
     };
   }
 
-  async preloadAllAudio({ fetchFn = globalThis.fetch } = {}) {
+  async preloadAllAudio({ fetchFn = globalThis.fetch, concurrency = 4 } = {}) {
     if (this.#disposed) {
       return this.getPreloadStats();
     }
@@ -1243,6 +1303,9 @@ export class ChgkAudioEngine {
         entries.push([cueId, entry.audioUrl]);
       }
     }
+    entries.sort(
+      (a, b) => (PRIORITY_RANK.get(a[0]) ?? Infinity) - (PRIORITY_RANK.get(b[0]) ?? Infinity),
+    );
 
     this.#preloadStats = {
       preloadedCount: this.#decodedBuffers.size,
@@ -1257,39 +1320,51 @@ export class ChgkAudioEngine {
         return this.getPreloadStats();
       }
 
-      for (const [cueId, audioUrl] of entries) {
-        if (this.#disposed) {
-          break;
-        }
-        const existing = this.#decodedBuffers.get(cueId);
-        if (existing && existing.url === audioUrl) {
-          continue;
-        }
-        try {
-          const res = await fetchFn(audioUrl, { cache: "no-store" });
-          if (!res || !res.ok) {
-            continue;
+      if (entries.length > 0) {
+        const workerCount = Math.max(1, Math.min(Math.floor(Number(concurrency) || 4), entries.length));
+        let nextIdx = 0;
+
+        const runWorker = async () => {
+          while (!this.#disposed) {
+            const idx = nextIdx;
+            nextIdx += 1;
+            if (idx >= entries.length) {
+              break;
+            }
+            const [cueId, audioUrl] = entries[idx];
+            const existing = this.#decodedBuffers.get(cueId);
+            if (existing && existing.url === audioUrl) {
+              continue;
+            }
+            try {
+              const res = await fetchFn(audioUrl);
+              if (!res || !res.ok) {
+                continue;
+              }
+              const rawBuf = await res.arrayBuffer();
+              const decodeInput = typeof rawBuf?.slice === "function" ? rawBuf.slice(0) : rawBuf;
+              const decodedBuffer = await ctx.decodeAudioData(decodeInput);
+              if (this.#disposed) {
+                break;
+              }
+              const latestUrl = this.#mediaMap.cues?.[cueId]?.audioUrl ?? null;
+              if (!decodedBuffer || latestUrl !== audioUrl) {
+                continue;
+              }
+              this.#decodedBuffers.set(cueId, { url: audioUrl, buffer: decodedBuffer });
+              this.#preloadStats = {
+                preloadedCount: this.#decodedBuffers.size,
+                totalAudioFiles: this.#countTotalAudioFiles(),
+                loading: true,
+              };
+              this.#onPreloadProgress?.(this.getPreloadStats());
+            } catch {
+              // Single-file fetch/decode failures must not abort remaining cues
+            }
           }
-          const rawBuf = await res.arrayBuffer();
-          const decodeInput = typeof rawBuf?.slice === "function" ? rawBuf.slice(0) : rawBuf;
-          const decodedBuffer = await ctx.decodeAudioData(decodeInput);
-          if (this.#disposed) {
-            break;
-          }
-          const latestUrl = this.#mediaMap.cues?.[cueId]?.audioUrl ?? null;
-          if (!decodedBuffer || latestUrl !== audioUrl) {
-            continue;
-          }
-          this.#decodedBuffers.set(cueId, { url: audioUrl, buffer: decodedBuffer });
-          this.#preloadStats = {
-            preloadedCount: this.#decodedBuffers.size,
-            totalAudioFiles: this.#countTotalAudioFiles(),
-            loading: true,
-          };
-          this.#onPreloadProgress?.(this.getPreloadStats());
-        } catch {
-          // Single-file fetch/decode failures must not abort remaining cues
-        }
+        };
+
+        await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
       }
     } finally {
       if (!this.#disposed) {
@@ -1346,6 +1421,13 @@ export class ChgkAudioEngine {
       throw new Error(`Unknown cueId: ${String(cueId)}`);
     }
 
+    if (cue.visualOnly === true) {
+      if (this.#ctx && this.#ctx.state === "running") {
+        this.#ensureKeepAlivePilot();
+      }
+      return;
+    }
+
     const ctx = this.#ensureContext();
     if (!ctx || !this.#masterGain) {
       return;
@@ -1392,6 +1474,10 @@ export class ChgkAudioEngine {
 
     if (voice.isFading || voice.disposed || this.#disposed || this.#activeVoices.get(cueId) !== voice) {
       return;
+    }
+
+    if (ctx.state === "running") {
+      this.#ensureKeepAlivePilot();
     }
 
     const audioUrl = this.#mediaMap.cues?.[cueId]?.audioUrl ?? null;
@@ -1765,6 +1851,27 @@ export class ChgkAudioEngine {
       this.#disposeVoice(voice);
     }
     this.#fadingVoices.clear();
+    if (this.#keepAliveOsc) {
+      try {
+        this.#keepAliveOsc.stop?.();
+      } catch {
+        // Ignore
+      }
+      try {
+        this.#keepAliveOsc.disconnect?.();
+      } catch {
+        // Ignore
+      }
+      this.#keepAliveOsc = null;
+    }
+    if (this.#keepAliveGain) {
+      try {
+        this.#keepAliveGain.disconnect?.();
+      } catch {
+        // Ignore
+      }
+      this.#keepAliveGain = null;
+    }
     if (this.#masterGain) {
       try {
         this.#masterGain.disconnect();
@@ -1775,6 +1882,10 @@ export class ChgkAudioEngine {
     }
     if (this.#ctx) {
       const ctx = this.#ctx;
+      if (this.#stateChangeHandler && typeof ctx.removeEventListener === "function") {
+        ctx.removeEventListener("statechange", this.#stateChangeHandler);
+      }
+      this.#stateChangeHandler = null;
       this.#ctx = null;
       if (typeof ctx.close === "function") {
         Promise.resolve(ctx.close()).catch(() => {});

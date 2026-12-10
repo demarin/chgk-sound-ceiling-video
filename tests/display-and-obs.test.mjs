@@ -345,6 +345,7 @@ function createFakeBufferAudioContext() {
   const scheduled = {
     oscillators: [],
     bufferSources: [],
+    gains: [],
     expRamps: [],
   };
 
@@ -378,11 +379,16 @@ function createFakeBufferAudioContext() {
     },
     async close() {},
     createGain() {
-      return {
+      const gainNode = {
         gain: makeAudioParam(1),
+        disconnected: false,
         connect() {},
-        disconnect() {},
+        disconnect() {
+          gainNode.disconnected = true;
+        },
       };
+      scheduled.gains.push(gainNode);
+      return gainNode;
     },
     createOscillator() {
       const osc = {
@@ -1453,6 +1459,82 @@ describe("Stage 03 — ChgkAudioEngine RAM Preloading, Offset Buffer Playback & 
     assert.ok(
       oscs20.some((o) => o.frequency.value === 1318.5 && Math.abs(o.startedAt - 28.0) < 1e-4),
     );
+  });
+
+  it("keeps hardware audio sink warm via 20 Hz pilot, starts RAM buffers synchronously, and keeps credits_macabre silent", async () => {
+    const prevAudioContext = globalThis.AudioContext;
+    const prevAudio = globalThis.Audio;
+    const fakeCtx = createFakeBufferAudioContext();
+    globalThis.AudioContext = function FakeAudioContext() {
+      return fakeCtx;
+    };
+    globalThis.Audio = function ForbiddenHtmlAudio() {
+      throw new Error("HTMLAudioElement must not be created");
+    };
+
+    try {
+      const engine = new ChgkAudioEngine({ initialVolume: 0.9 });
+      await engine.unlock();
+
+      // 1. Keep-alive pilot check
+      assert.equal(engine.isKeepAliveActive(), true);
+      const pilotOsc = fakeCtx.scheduled.oscillators.find((o) => o.frequency.value === 20);
+      assert.ok(pilotOsc, "20 Hz keep-alive oscillator must be created");
+      assert.equal(pilotOsc.type, "sine");
+      assert.ok(
+        fakeCtx.scheduled.gains.some((g) => Math.abs(g.gain.value - 0.000015) < 1e-9),
+        "Keep-alive gain must be 0.000015 (-96.5 dBFS)",
+      );
+
+      // 2. Synchronous RAM hot-path check
+      engine.updateMediaMap({
+        cues: {
+          gong: { audioUrl: "/media/audio/gong.mp3" },
+        },
+      });
+      await engine.preloadAllAudio({
+        fetchFn: async () => ({
+          ok: true,
+          async arrayBuffer() {
+            return new TextEncoder().encode("VALID-GONG-MP3").buffer;
+          },
+        }),
+      });
+
+      const p = engine.startCue("gong");
+      assert.equal(fakeCtx.scheduled.bufferSources.length, 1);
+      assert.equal(fakeCtx.scheduled.bufferSources[0].startedArgs.when, fakeCtx.currentTime);
+      await p;
+
+      // 3. Visual-only silence + crossfade check
+      const oscCountBeforeCredits = fakeCtx.scheduled.oscillators.length;
+      const bufCountBeforeCredits = fakeCtx.scheduled.bufferSources.length;
+
+      await engine.startCue("credits_macabre");
+      assert.equal(engine.getPlaybackProgress("credits_macabre"), null);
+      assert.equal(fakeCtx.scheduled.bufferSources.length, bufCountBeforeCredits);
+      assert.equal(fakeCtx.scheduled.oscillators.length, oscCountBeforeCredits);
+
+      engine.executeCommand({
+        type: "CROSSFADE",
+        cueId: "credits_macabre",
+        fadeOutCueId: "gong",
+        fadeDurationMs: 100,
+      });
+      assert.equal(engine.getPlaybackProgress("credits_macabre"), null);
+      assert.equal(fakeCtx.scheduled.bufferSources.length, bufCountBeforeCredits);
+      assert.equal(fakeCtx.scheduled.oscillators.length, oscCountBeforeCredits);
+
+      await new Promise((r) => setTimeout(r, 140));
+      assert.equal(engine.getPlaybackProgress("gong"), null);
+
+      engine.dispose();
+      assert.equal(engine.isKeepAliveActive(), false);
+      assert.notEqual(pilotOsc.stoppedAt, null);
+    } finally {
+      globalThis.AudioContext = prevAudioContext;
+      globalThis.Audio = prevAudio;
+    }
   });
 });
 

@@ -560,4 +560,9 @@ describe("ChGK Stage 02 UI, Engines & Integration Contracts", () => {
     await new Promise((r) => setTimeout(r, 180));
     videoEngine.dispose();
   });
+
+  it("wires operator-app.js to preload audio into RAM via audioEngine.preloadAllAudio()", async () => {
+    const operatorJs = await fsp.readFile(path.join(ROOT_DIR, "public", "js", "operator-app.js"), "utf8");
+    assert.ok(operatorJs.includes("audioEngine.preloadAllAudio()"));
+  });
 });

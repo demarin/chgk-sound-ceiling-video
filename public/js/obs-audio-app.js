@@ -229,7 +229,7 @@ function initObsAudioApp() {
       const offsetSec = Math.max(0, baseOffsetSec + waitDeltaSec);
 
       const cue = state.activeCueId ? getCueById(state.activeCueId) : null;
-      if (cue && !state.audioEnded && offsetSec < cue.durationSec - 0.1) {
+      if (cue && !cue.visualOnly && !Boolean(state.audioEnded) && offsetSec < cue.durationSec - 0.1) {
         audioEngine.fadeOutAll(Math.min(250, fadeDurationMs));
         void audioEngine.startCue(cue.id, {
           isCrossfade: false,

@@ -69,6 +69,7 @@ function defineCue({
   beeps = EMPTY_BEEPS,
   visualPreset,
   holdVideoOnEnd = false,
+  visualOnly = false,
 }) {
   return Object.freeze({
     id,
@@ -83,6 +84,7 @@ function defineCue({
     synthPreset: id,
     visualPreset,
     holdVideoOnEnd: Boolean(holdVideoOnEnd),
+    visualOnly: Boolean(visualOnly),
   });
 }
 
@@ -335,12 +337,14 @@ export const CUES = Object.freeze([
     id: "credits_macabre",
     category: "finale",
     title: "Финальные титры",
-    subtitle: "Ekseption — Dance Macabre",
+    subtitle: "Только потолочное видео (цикл)",
     hotkey: "KeyD",
     hotkeyLabel: "D",
     variant: "gold",
     durationSec: 24,
     visualPreset: "finale",
+    holdVideoOnEnd: true,
+    visualOnly: true,
   }),
 ]);
 

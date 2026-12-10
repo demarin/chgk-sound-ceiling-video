@@ -77,12 +77,13 @@ export class TransitionController {
     if (!CUE_BY_ID.has(cueId)) {
       throw new Error(`Unknown cueId: ${String(cueId)}`);
     }
+    const cue = CUE_BY_ID.get(cueId);
 
     this.#transitionSeq += 1;
 
     // Case A: Idle -> start new cue and switch ceiling from idle to cue visual
     if (this.#activeCueId === null) {
-      this.#audioEnded = false;
+      this.#audioEnded = Boolean(cue.visualOnly);
       this.#fadingOutCueIds.delete(cueId);
       this.#activeCueId = cueId;
       this.#startedAtMs = this.#nowFn();
@@ -122,7 +123,7 @@ export class TransitionController {
     // Case C: Different cue clicked while active -> simultaneous audio & video crossfade
     const prevCueId = this.#activeCueId;
     const prevAudioEnded = this.#audioEnded;
-    this.#audioEnded = false;
+    this.#audioEnded = Boolean(cue.visualOnly);
     this.#fadingOutCueIds.delete(cueId);
     if (!prevAudioEnded) {
       this.#fadingOutCueIds.add(prevCueId);

@@ -452,7 +452,7 @@ function createCueCardElement(cue) {
 
   const audioBadge = document.createElement("span");
   audioBadge.className = "cue-badge cue-badge--audio";
-  audioBadge.textContent = "SYNTH";
+  audioBadge.textContent = cue.visualOnly ? "БЕЗ ЗВУКА" : "SYNTH";
 
   const videoBadge = document.createElement("span");
   videoBadge.className = "cue-badge cue-badge--video";
@@ -460,7 +460,7 @@ function createCueCardElement(cue) {
 
   const durBadge = document.createElement("span");
   durBadge.className = "cue-badge cue-badge--dur";
-  durBadge.textContent = `${cue.durationSec}с`;
+  durBadge.textContent = cue.visualOnly ? "∞" : `${cue.durationSec}с`;
 
   badges.append(audioBadge, videoBadge, durBadge);
 
@@ -597,6 +597,8 @@ function initOperatorApp() {
     fadeDurationMs: Number(sliderFadeDuration?.value ?? 700),
   });
 
+  let preloadChain = Promise.resolve();
+
   const audioEngine = new ChgkAudioEngine({
     initialVolume: masterVolume,
     onNaturalEnd: (cueId) => {
@@ -604,6 +606,9 @@ function initOperatorApp() {
     },
     onFadeComplete: (cueId) => {
       controller.notifyFadeCompleted(cueId);
+    },
+    onPreloadProgress: () => {
+      updateAudioStatusBadge();
     },
   });
 
@@ -614,12 +619,19 @@ function initOperatorApp() {
     if (!audioStatusBadge) {
       return;
     }
+    const stats = audioEngine.getPreloadStats();
+    const ramSuffix =
+      stats.totalAudioFiles > 0
+        ? stats.loading
+          ? ` · Кэш RAM ${stats.preloadedCount}/${stats.totalAudioFiles}…`
+          : ` · RAM ${stats.preloadedCount}/${stats.totalAudioFiles}`
+        : "";
     if (audioEngine.isUnlocked()) {
-      audioStatusBadge.textContent = "Аудио: Активно (Web Audio)";
+      audioStatusBadge.textContent = `Аудио: Прогрето${ramSuffix}`;
       audioStatusBadge.classList.remove("is-standby");
       audioStatusBadge.classList.add("is-ready");
     } else {
-      audioStatusBadge.textContent = "Аудио: Ожидает клика";
+      audioStatusBadge.textContent = `Аудио: Ожидает клика${ramSuffix}`;
       audioStatusBadge.classList.remove("is-ready");
       audioStatusBadge.classList.add("is-standby");
     }
@@ -925,13 +937,17 @@ function initOperatorApp() {
   function updateCardStates(snapshot) {
     const fadingSet = new Set(snapshot.fadingOutCueIds);
     const audioEnded = controller.isAudioEnded();
+    const activeCue = snapshot.activeCueId ? getCueById(snapshot.activeCueId) : null;
 
     for (const [cueId, card] of cardByCueId.entries()) {
       if (snapshot.activeCueId === cueId) {
         card.el.dataset.state = "active";
-        card.el.dataset.videoHold = audioEnded ? "true" : "false";
+        card.el.dataset.videoHold = activeCue?.visualOnly || audioEnded ? "true" : "false";
         card.el.setAttribute("aria-pressed", "true");
-        if (audioEnded) {
+        if (activeCue?.visualOnly) {
+          card.hintEl.textContent = "Видео титров (цикл) · Клик → вернуть фон";
+          card.progressFill.style.width = "100%";
+        } else if (audioEnded) {
           card.hintEl.textContent = "Видео паузы (цикл) · Клик → вернуть фон";
           card.progressFill.style.width = "100%";
         } else {
@@ -954,14 +970,15 @@ function initOperatorApp() {
       }
     }
 
-    const activeCue = snapshot.activeCueId ? getCueById(snapshot.activeCueId) : null;
     if (nowPlayingTitle) {
       nowPlayingTitle.textContent = activeCue
         ? activeCue.title
         : "Ожидание · Потолок: Фоновый цикл";
     }
     if (nowPlayingSubtitle) {
-      if (activeCue && audioEnded) {
+      if (activeCue?.visualOnly) {
+        nowPlayingSubtitle.textContent = `${activeCue.subtitle} · Без звука, видео идёт по кругу`;
+      } else if (activeCue && audioEnded) {
         nowPlayingSubtitle.textContent = `${activeCue.subtitle} · Аудио завершено, видео паузы идёт по кругу`;
       } else if (activeCue) {
         nowPlayingSubtitle.textContent = `${activeCue.subtitle} · Повторный клик — плавный Fade Out`;
@@ -969,7 +986,21 @@ function initOperatorApp() {
         nowPlayingSubtitle.textContent = "Нажмите любую кнопку сигнала или горячую клавишу";
       }
     }
-    if (activeCue && audioEnded) {
+    if (activeCue?.visualOnly) {
+      if (nowPlayingTimer) {
+        nowPlayingTimer.textContent = "∞ ЦИКЛ";
+        nowPlayingTimer.classList.remove("is-warn", "is-end");
+      }
+      if (nowPlayingProgressBar) {
+        nowPlayingProgressBar.classList.remove("is-warn", "is-end");
+        nowPlayingProgressBar.setAttribute("aria-valuenow", "100");
+      }
+      if (nowPlayingProgressFill) {
+        nowPlayingProgressFill.style.width = "100%";
+        nowPlayingProgressFill.classList.remove("is-warn", "is-end");
+      }
+      previewVideoEngine.setTimerProgress(null);
+    } else if (activeCue && audioEnded) {
       if (nowPlayingProgressFill) {
         nowPlayingProgressFill.style.width = "100%";
       }
@@ -1026,6 +1057,8 @@ function initOperatorApp() {
       }
       const data = await res.json();
       audioEngine.updateMediaMap(data);
+      preloadChain = preloadChain.then(() => audioEngine.preloadAllAudio()).catch(() => {});
+      updateAudioStatusBadge();
       previewVideoEngine.updateMediaMap(data);
 
       const counts = data.counts ?? { audioFound: 0, videoFound: 0 };
@@ -1038,12 +1071,19 @@ function initOperatorApp() {
 
       for (const [cueId, card] of cardByCueId.entries()) {
         const entry = data.cues?.[cueId];
+        const cue = getCueById(cueId);
         const hasAudio = Boolean(entry?.audioUrl);
         const hasVideo = Boolean(entry?.videoUrl);
 
-        card.audioBadge.textContent = hasAudio ? "MP3" : "SYNTH";
-        card.audioBadge.classList.toggle("is-real-media", hasAudio);
-        card.audioBadge.title = entry?.audioFile ?? "Синтезатор Web Audio";
+        if (cue?.visualOnly) {
+          card.audioBadge.textContent = "БЕЗ ЗВУКА";
+          card.audioBadge.classList.add("is-real-media");
+          card.audioBadge.title = "Только потолочный видеоэффект (без аудио)";
+        } else {
+          card.audioBadge.textContent = hasAudio ? "MP3" : "SYNTH";
+          card.audioBadge.classList.toggle("is-real-media", hasAudio);
+          card.audioBadge.title = entry?.audioFile ?? "Синтезатор Web Audio";
+        }
 
         card.videoBadge.textContent = hasVideo ? "MP4" : "FX";
         card.videoBadge.classList.toggle("is-real-media", hasVideo);
@@ -1233,11 +1273,23 @@ function initOperatorApp() {
     }
   });
 
-  // Pre-unlock Web Audio on any first user pointer interaction
-  const onFirstGesture = () => {
-    void unlockAudio();
+  // Keep Web Audio unlocked across pointer gestures, window focus, and tab visibility
+  const onPointerUnlock = () => {
+    if (!audioEngine.isUnlocked()) {
+      void unlockAudio();
+    }
   };
-  document.addEventListener("pointerdown", onFirstGesture, { once: true, passive: true });
+  document.addEventListener("pointerdown", onPointerUnlock, { passive: true });
+  window.addEventListener("focus", () => {
+    if (!audioEngine.isUnlocked()) {
+      void unlockAudio();
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && !audioEngine.isUnlocked()) {
+      void unlockAudio();
+    }
+  });
 
   // Respond immediately when projector window opens or closes
   if (channel) {

@@ -197,10 +197,15 @@ describe("Catalog (public/js/catalog.js)", () => {
       assert.equal(typeof cue.subtitle, "string");
       assert.ok(cue.durationSec > 0);
       assert.ok(Array.isArray(cue.beeps));
-      if (cue.id === "tea_pause" || cue.id === "music_pause") {
+      if (cue.id === "tea_pause" || cue.id === "music_pause" || cue.id === "credits_macabre") {
         assert.equal(cue.holdVideoOnEnd, true, `${cue.id} must have holdVideoOnEnd=true`);
       } else {
         assert.equal(cue.holdVideoOnEnd, false, `${cue.id} must have holdVideoOnEnd=false`);
+      }
+      if (cue.id === "credits_macabre") {
+        assert.equal(cue.visualOnly, true, `${cue.id} must have visualOnly=true`);
+      } else {
+        assert.equal(cue.visualOnly, false, `${cue.id} must have visualOnly=false`);
       }
 
       assert.equal(ids.has(cue.id), false, `Duplicate cue id: ${cue.id}`);
@@ -252,6 +257,9 @@ describe("Catalog (public/js/catalog.js)", () => {
     assert.equal(getCueById("sector_superblitz")?.subtitle, "Glenn Miller — In the Mood");
     assert.equal(getCueById("music_pause")?.subtitle, "KPM — Set the Night Alight");
     assert.equal(getCueById("music_pause")?.holdVideoOnEnd, true);
+    assert.equal(getCueById("credits_macabre")?.subtitle, "Только потолочное видео (цикл)");
+    assert.equal(getCueById("credits_macabre")?.holdVideoOnEnd, true);
+    assert.equal(getCueById("credits_macabre")?.visualOnly, true);
 
     const grouped = getCuesByCategory();
     assert.equal(grouped.length, 5);
@@ -502,6 +510,36 @@ describe("TransitionController (public/js/transition-controller.js)", () => {
     assert.deepEqual(panicCmd.fadingOutCueIds, []);
     assert.equal(panicCmd.ceilingVideoId, "idle");
     assert.equal(ctrl.isAudioEnded(), false);
+  });
+
+  it("handles visualOnly cue (credits_macabre) without audio and crossfades out prior audio", () => {
+    const ctrl = new TransitionController({ fadeDurationMs: 700, nowFn: () => 9000 });
+
+    // 1. Idle -> triggerCue("credits_macabre")
+    const startCmd = ctrl.triggerCue("credits_macabre");
+    assert.equal(startCmd.type, "START");
+    assert.equal(startCmd.cueId, "credits_macabre");
+    assert.equal(startCmd.ceilingVideoId, "credits_macabre");
+    assert.equal(ctrl.isAudioEnded(), true);
+
+    // 2. Second click -> FADE_OUT_TO_IDLE with no audio fade-out
+    const stopCmd = ctrl.triggerCue("credits_macabre");
+    assert.equal(stopCmd.type, "FADE_OUT_TO_IDLE");
+    assert.equal(stopCmd.fadeOutCueId, null);
+    assert.deepEqual(ctrl.getSnapshot().fadingOutCueIds, []);
+    assert.equal(ctrl.isAudioEnded(), false);
+    assert.equal(ctrl.getSnapshot().ceilingVideoId, "idle");
+
+    // 3. Active audio cue (crystal_owl) -> triggerCue("credits_macabre") -> CROSSFADE
+    ctrl.triggerCue("crystal_owl");
+    assert.equal(ctrl.isAudioEnded(), false);
+    const crossCmd = ctrl.triggerCue("credits_macabre");
+    assert.equal(crossCmd.type, "CROSSFADE");
+    assert.equal(crossCmd.cueId, "credits_macabre");
+    assert.equal(crossCmd.fadeOutCueId, "crystal_owl");
+    assert.deepEqual(ctrl.getSnapshot().fadingOutCueIds, ["crystal_owl"]);
+    assert.equal(ctrl.getSnapshot().activeCueId, "credits_macabre");
+    assert.equal(ctrl.isAudioEnded(), true);
   });
 });
 
@@ -857,16 +895,17 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
     const audioMappedEntries = manifestEntries.filter(
       ([, entry]) => typeof entry.audio === "string" && entry.audio.length > 0,
     );
-    assert.equal(audioMappedEntries.length, 22);
+    assert.equal(audioMappedEntries.length, 21);
     assert.deepEqual(
       new Set(audioMappedEntries.map(([cueId]) => cueId)),
-      new Set(CUES.map((c) => c.id)),
+      new Set(CUES.filter((c) => c.id !== "credits_macabre").map((c) => c.id)),
     );
     assert.equal(manifest.cues.intro_queen.audio, "intro_modern_2013_logo.mp3");
     assert.equal(manifest.cues.team_present.audio, "team_present_hooked_on_swing_in_the_mood.mp3");
     assert.equal(manifest.cues.sector_superblitz.audio, "glenn_miller_in_the_mood.mp3");
     assert.equal(manifest.cues.music_pause.audio, "set_the_night_alight_kpm.mp3");
-    assert.equal(manifest.cues.credits_macabre.audio, "chgk2_end.mp3");
+    assert.equal("audio" in manifest.cues.credits_macabre, false);
+    assert.equal(manifest.cues.credits_macabre.video, "credits_macabre.mp4");
 
     const repoApp = createChgkServer({
       rootDir: repoRoot,
@@ -877,7 +916,7 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
     try {
       const catalog = await repoApp.scanMediaCatalog();
       assert.equal(catalog.counts.totalCues, 22);
-      assert.equal(catalog.counts.audioFound, 22);
+      assert.equal(catalog.counts.audioFound, 21);
       assert.equal(catalog.counts.videoFound, 22);
       assert.equal(catalog.counts.hasIdleVideo, true);
 
@@ -901,10 +940,15 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
       }
 
       for (const [cueId, entry] of manifestEntries) {
-        assert.equal(audioFiles.has(entry.audio), true, `Missing audio file on disk: ${entry.audio}`);
+        if (entry.audio) {
+          assert.equal(audioFiles.has(entry.audio), true, `Missing audio file on disk: ${entry.audio}`);
+          assert.equal(catalog.cues[cueId].audioFile, entry.audio);
+          assert.equal(catalog.cues[cueId].audioUrl, `/media/audio/${encodeURIComponent(entry.audio)}`);
+        } else {
+          assert.equal(catalog.cues[cueId].audioFile, null);
+          assert.equal(catalog.cues[cueId].audioUrl, null);
+        }
         assert.equal(videoFiles.has(entry.video), true, `Missing video file on disk: ${entry.video}`);
-        assert.equal(catalog.cues[cueId].audioFile, entry.audio);
-        assert.equal(catalog.cues[cueId].audioUrl, `/media/audio/${encodeURIComponent(entry.audio)}`);
         assert.equal(catalog.cues[cueId].videoFile, entry.video);
         assert.equal(catalog.cues[cueId].videoUrl, `/media/video/${encodeURIComponent(entry.video)}`);
       }
