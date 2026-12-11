@@ -77,12 +77,11 @@ static inline float fast_cosf(float x) {
     return fast_sinf(x + HALF_PI);
 }
 
-// High-punch AgX-inspired physical additive filmic roll-off:
-// 1. Single beams sit cleanly around ~190-212/255 in their dominant channel (vivid, saturated, visible in a lit room).
-// 2. When beams cross (m > 1.08), peak intensity climbs smoothly toward 253/255 AND excess photon energy
-//    spills smoothly into secondary RGB channels (up to 84% warm incandescent tint at the pinpoint apex m >= 4.2),
-//    driving true perceived Rec.709 luminance Y right up to 246-251/255 (~95% of physical projector lumens!)
-//    with a strictly monotonic C^1 spatial gradient and 0.000% flat #FFFFFF clipped blotches!
+// Dual-mode tone mapper:
+// - mode == 0 (classic ecf7cc8): original per-channel `v / sqrt(1 + 0.55 * v^2)` for all 16 videos
+//   that had zero white overexposure at ecf7cc8 (natural wave/layer mixing without intersection tampering).
+// - mode == 1 (intersection_gradient): smooth high-brightness non-clipping roll-off + rational spillover
+//   used ONLY for the 7 videos that had blown-out white intersection patches at ecf7cc8.
 void tone_map_to_rgb24(
     const float* __restrict__ rgb_in,
     const float* __restrict__ p_mask,
@@ -90,7 +89,8 @@ void tone_map_to_rgb24(
     uint8_t* __restrict__ out_u8,
     int H,
     int W,
-    int frame_idx
+    int frame_idx,
+    int mode
 ) {
     const int shift = (frame_idx * 11) % W;
     for (int y = 0; y < H; ++y) {
@@ -115,6 +115,30 @@ void tone_map_to_rgb24(
                 continue;
             }
             const float* px_in = in_row + x * 3;
+            int dx = x + shift;
+            if (dx >= W) dx -= W;
+            const float* dith = dither_row + dx * 3;
+
+            if (mode == 0) {
+                for (int c = 0; c < 3; ++c) {
+                    const float v = px_in[c];
+                    if (v <= 0.0f) {
+                        px_out[c] = 0;
+                        continue;
+                    }
+                    const float toned = (v / sqrtf(1.0f + 0.55f * v * v)) * pm;
+                    if (toned <= 0.0025f) {
+                        px_out[c] = 0;
+                    } else {
+                        float d = toned + dith[c] * y_flip;
+                        if (d < 0.0f) d = 0.0f;
+                        if (d > 1.0f) d = 1.0f;
+                        px_out[c] = (uint8_t)(d * 255.0f + 0.5f);
+                    }
+                }
+                continue;
+            }
+
             float r = px_in[0] > 0.0f ? px_in[0] : 0.0f;
             float g = px_in[1] > 0.0f ? px_in[1] : 0.0f;
             float b = px_in[2] > 0.0f ? px_in[2] : 0.0f;
@@ -135,22 +159,14 @@ void tone_map_to_rgb24(
             float gs = g * scale;
             float bs = b * scale;
 
-            // Smooth chromatic energy spillover into secondary channels at high multi-beam energies (m > 1.08):
-            // unlocks full 3-channel projector lumen output (Y ~ 247-251/255) at focal apexes while keeping
-            // a subtle chromatic signature tint and strictly monotonic gradient (zero flat #FFFFFF plateau!).
             if (m > 1.08f) {
                 const float ex = m - 1.08f;
-                // Rational smooth curve: 0 at m=1.08, ~0.42 at m=2.1, ~0.72 at m=3.5, asymptote 0.85 (never 1.00 flat white!)
                 const float sheen = (0.85f * ex * ex) / (1.15f + ex * ex);
                 const float om = 1.0f - sheen;
                 rs = rs * om + (m_toned * 1.000f) * sheen;
                 gs = gs * om + (m_toned * 0.982f) * sheen;
                 bs = bs * om + (m_toned * 0.935f) * sheen;
             }
-
-            int dx = x + shift;
-            if (dx >= W) dx -= W;
-            const float* dith = dither_row + dx * 3;
 
             const float ch[3] = { rs * pm, gs * pm, bs * pm };
             for (int c = 0; c < 3; ++c) {
@@ -452,10 +468,7 @@ void idle_waves_c(
 ) {
     const float cp1 = cosf(p1);
     const float sp1 = sinf(p1);
-    const float rim_amp = (0.75f + 0.25f * sp1) * 0.76f;
-    const float cb0 = 0.45f * c_cool[0] + 0.55f * c_warm[0] + 0.16f;
-    const float cb1 = 0.45f * c_cool[1] + 0.55f * c_warm[1] + 0.14f;
-    const float cb2 = 0.45f * c_cool[2] + 0.55f * c_warm[2] + 0.10f;
+    const float rim_amp = (0.75f + 0.25f * sp1) * 0.75f;
 
     const size_t N = (size_t)H * W;
     for (size_t i = 0; i < N; ++i) {
@@ -471,16 +484,14 @@ void idle_waves_c(
         const float s2 = 0.5f + 0.5f * fast_sinf(r * 11.0f - p2 + 1.2f - 0.4f * warp);
         const float cr1 = (s1 > 1e-4f) ? expf(exp1_2d[i] * logf(s1)) : 0.0f;
         const float cr2 = (s2 > 1e-4f) ? expf(exp2_2d[i] * logf(s2)) : 0.0f;
-        const float prod = cr1 * cr2;
-        const float w_cross = (prod > 1e-5f) ? (expf(1.20f * logf(prod)) * 1.45f) : 0.0f;
         const float dr = (r - 0.13f) * (1.0f / 0.028f);
         const float rim = (dr * dr < 10.0f) ? (expf(-(dr * dr)) * rim_amp) : 0.0f;
 
-        const float a1 = cr1 * 0.95f;
-        const float a2 = cr2 * 0.62f + rim;
-        px[0] = (a1 * c_cool[0] + a2 * c_warm[0] + w_cross * cb0) * m;
-        px[1] = (a1 * c_cool[1] + a2 * c_warm[1] + w_cross * cb1) * m;
-        px[2] = (a1 * c_cool[2] + a2 * c_warm[2] + w_cross * cb2) * m;
+        const float a1 = cr1 * 1.05f;
+        const float a2 = cr2 * 0.52f + rim;
+        px[0] = (a1 * c_cool[0] + a2 * c_warm[0]) * m;
+        px[1] = (a1 * c_cool[1] + a2 * c_warm[1]) * m;
+        px[2] = (a1 * c_cool[2] + a2 * c_warm[2]) * m;
     }
 }
 
@@ -883,7 +894,8 @@ class GridGeometry:
         profile = np.exp(-((perp / w) ** 2)) * np.exp(-along_pos / reach) * _smoothstep(0.0, 0.22, along_pos)
         return np.where(valid, profile, 0.0).astype(np.float32)
 
-    def to_rgb24(self, rgb_float: np.ndarray, frame_idx: int) -> np.ndarray:
+    def to_rgb24(self, rgb_float: np.ndarray, frame_idx: int, intersection_gradient: bool = False) -> np.ndarray:
+        mode = 1 if intersection_gradient else 0
         if self._c_lib is not None:
             contig = np.ascontiguousarray(rgb_float, dtype=np.float32)
             self._c_lib.tone_map_to_rgb24(
@@ -894,25 +906,32 @@ class GridGeometry:
                 ctypes.c_int(self.h),
                 ctypes.c_int(self.w),
                 ctypes.c_int(frame_idx),
+                ctypes.c_int(mode),
             )
             return self._out_u8
 
         clipped = np.maximum(rgb_float, 0.0)
-        m = np.max(clipped, axis=-1, keepdims=True)
-        safe_m = np.where(m > 1e-5, m, 1.0)
-        m_toned = np.minimum((1.022 * m) / np.sqrt(0.62 + m * m), 0.994)
-        scale = np.where(m > 1e-5, m_toned / safe_m, 0.0)
-        sat = clipped * scale
-
-        ex = np.maximum(m - 1.08, 0.0)
-        sheen = (0.85 * ex * ex) / (1.15 + ex * ex)
-        incand = m_toned * np.array([[[1.000, 0.982, 0.935]]], dtype=np.float32)
-        toned = (sat * (1.0 - sheen) + incand * sheen) * self.particle_mask[:, :, None]
-
         shift = (frame_idx * 11) % self.w
         dith = np.roll(self.dither_row, -shift, axis=0)[None, :, :]
-        lit = toned > 0.0022
-        out = np.where(lit, np.clip(toned + dith, 0.0, 0.994), 0.0)
+
+        if not intersection_gradient:
+            toned = (clipped / np.sqrt(1.0 + 0.55 * clipped * clipped)) * self.particle_mask[:, :, None]
+            lit = toned > 0.0025
+            out = np.where(lit, np.clip(toned + dith, 0.0, 1.0), 0.0)
+        else:
+            m = np.max(clipped, axis=-1, keepdims=True)
+            safe_m = np.where(m > 1e-5, m, 1.0)
+            m_toned = np.minimum((1.022 * m) / np.sqrt(0.62 + m * m), 0.994)
+            scale = np.where(m > 1e-5, m_toned / safe_m, 0.0)
+            sat = clipped * scale
+
+            ex = np.maximum(m - 1.08, 0.0)
+            sheen = (0.85 * ex * ex) / (1.15 + ex * ex)
+            incand = m_toned * np.array([[[1.000, 0.982, 0.935]]], dtype=np.float32)
+            toned = (sat * (1.0 - sheen) + incand * sheen) * self.particle_mask[:, :, None]
+            lit = toned > 0.0022
+            out = np.where(lit, np.clip(toned + dith, 0.0, 0.994), 0.0)
+
         out[0:2, :, :] = 0.0
         out[-2:, :, :] = 0.0
         out[:, 0:2, :] = 0.0
@@ -994,14 +1013,10 @@ def shader_idle(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
     crest2 = (0.5 + 0.5 * np.sin(g.r * 11.0 - p2 + 1.2 - 0.4 * warp)) ** g.idle_exp2
     rosette_rim = np.exp(-((g.r - 0.13) / 0.028) ** 2) * (0.75 + 0.25 * math.sin(p1))
 
-    wave_cross = ((crest1 * crest2) ** 1.20) * 1.45
-    c_blend = 0.45 * c_cool + 0.55 * c_warm + _rgb(0.16, 0.14, 0.10)
-
     field = (
-        crest1[:, :, None] * c_cool * 0.95
-        + crest2[:, :, None] * c_warm * 0.62
-        + wave_cross[:, :, None] * c_blend
-        + rosette_rim[:, :, None] * c_warm * 0.76
+        crest1[:, :, None] * c_cool * 1.05
+        + crest2[:, :, None] * c_warm * 0.52
+        + rosette_rim[:, :, None] * c_warm * 0.75
     )
     return field * g.idle_mask[:, :, None]
 
@@ -1115,7 +1130,7 @@ def shader_team_present(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
     beams_alt = np.zeros((g.h, g.w), dtype=np.float32)
     for k in range(6):
         ang = (k / 6.0) * TAU + p1
-        b = g.beam_fan(0.0, 0.0, ang, 0.165, reach=1.85)
+        b = g.beam_fan(0.0, 0.0, ang, 0.16, reach=1.85)
         if k % 2 == 0:
             beams += b
         else:
@@ -1126,18 +1141,13 @@ def shader_team_present(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
     ang_p = idx * 2.39996 + p1 * (1.0 + (idx % 2))
     px = rad * np.cos(ang_p) * 1.35
     py = rad * np.sin(ang_p) * 0.82
-    cols = np.where((idx[:, None] % 2) == 0, np.array([[1.0, 0.82, 0.35]]), np.array([[0.30, 0.95, 0.85]])).astype(np.float32) * 0.80
+    cols = np.where((idx[:, None] % 2) == 0, np.array([[1.0, 0.82, 0.35]]), np.array([[0.35, 0.95, 0.85]])).astype(np.float32) * 0.78
     bokeh = g.render_gaussian_particles(px, py, 0.036, cols)
 
-    bokeh_lum = (0.35 * bokeh[:, :, 0] + 0.45 * bokeh[:, :, 1] + 0.20 * bokeh[:, :, 2])
-    beam_total = beams + beams_alt
-    # Bright focal accents where adjacent beams overlap AND where bokeh orbs cross through the spotlight beams!
-    beam_cross = ((beams * beams_alt) ** 1.15) * 2.40 + ((beam_total * bokeh_lum) ** 1.25) * 2.10
-    rosette = np.exp(-((g.r - 0.12) / 0.025) ** 2)[:, :, None] * _rgb(1.0, 0.88, 0.46) * 1.15
+    rosette = np.exp(-((g.r - 0.12) / 0.025) ** 2)[:, :, None] * _rgb(1.0, 0.86, 0.42)
     body = (
-        beams[:, :, None] * _rgb(1.0, 0.72, 0.20) * 0.88
-        + beams_alt[:, :, None] * _rgb(0.20, 0.88, 0.84) * 0.76
-        + beam_cross[:, :, None] * _rgb(1.0, 0.96, 0.80)
+        beams[:, :, None] * _rgb(1.0, 0.74, 0.22) * 1.05
+        + beams_alt[:, :, None] * _rgb(0.24, 0.88, 0.82) * 0.75
         + rosette
     ) * g.wide_mask[:, :, None]
     return body + bokeh * g.wide_mask[:, :, None]
@@ -1400,13 +1410,13 @@ def shader_black_box(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
     p_mist = TAU * tau
     smoke = g.fbm_clouds(1.6, p_mist, -p_mist) * np.exp(-((g.r / 0.78) ** 2))
 
-    edges = e1 * 1.05 + e2 * 0.92 + e3 * 0.88
-    auras = g1 * 0.42 + g2 * 0.36 + g3 * 0.34
+    edges = e1 * 1.15 + e2 * 0.95 + e3 * 0.90
+    auras = g1 * 0.44 + g2 * 0.38 + g3 * 0.36
 
     return (
-        smoke[:, :, None] * _rgb(0.24, 0.36, 0.56) * 0.58
-        + auras[:, :, None] * _rgb(0.52, 0.72, 1.00)
-        + edges[:, :, None] * _rgb(0.84, 0.92, 1.00) * 1.05
+        smoke[:, :, None] * _rgb(0.30, 0.40, 0.56) * 0.55
+        + auras[:, :, None] * _rgb(0.68, 0.80, 1.00)
+        + edges[:, :, None] * _rgb(0.96, 0.98, 1.00) * 1.30
     ) * g.wide_mask[:, :, None]
 
 
@@ -1771,16 +1781,10 @@ def shader_wrong_3(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
     ).astype(np.float32)
     motes = g.render_gaussian_particles(px, py, _W3_SZ, m_cols)
 
-    # Focused ridge-center accent on wide twilight bands (high exponent keeps highlight compact, never a wide white patch!)
-    ov_ab = slats_blue * slats_burgundy
-    ov_av = slats_blue * slats_violet
-    cross_noir = (ov_ab ** 2.10) * 1.10 + (ov_ab ** 4.20) * 2.35 + (ov_av ** 2.60) * 0.95
-
     field = (
-        slats_blue[:, :, None] * _rgb(0.20, 0.40, 0.86) * 0.80
-        + slats_burgundy[:, :, None] * _rgb(0.86, 0.14, 0.30) * 0.76
-        + slats_violet[:, :, None] * _rgb(0.48, 0.24, 0.74) * 0.50
-        + cross_noir[:, :, None] * _rgb(0.98, 0.78, 1.00)
+        slats_blue[:, :, None] * _rgb(0.22, 0.38, 0.78) * 0.90
+        + slats_burgundy[:, :, None] * _rgb(0.78, 0.14, 0.28) * 0.82
+        + slats_violet[:, :, None] * _rgb(0.46, 0.22, 0.68) * 0.50
         + motes
     )
     return field * g.wide_mask[:, :, None]
@@ -1930,7 +1934,7 @@ def shader_tea_pause(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
         for c_idx, w_c in enumerate(w_list):
             if w_c > 0.0:
                 cols[idx_k] += w_c * _TEA_CHAPTERS[c_idx][0][idx_k]
-    cols *= 0.56
+    cols *= 0.62
 
     u_ridge = (tau - 0.07) % 1.0
     w_ridge = _tea_chapter_weights(u_ridge, n_ch)
@@ -1938,12 +1942,10 @@ def shader_tea_pause(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
 
     pools = g.render_gaussian_particles(px, py, 0.36, cols)
     lum = 0.38 * pools[:, :, 0] + 0.42 * pools[:, :, 1] + 0.20 * pools[:, :, 2]
-    silk_ridges = (0.5 + 0.5 * np.sin(lum * 7.8 + p1)) ** 2.3
-    # Luminous caustics where pools overlap and fold
-    fold_gleam = (np.clip(lum, 0.0, 1.5) ** 1.75) * 0.34
+    silk_ridges = (0.5 + 0.5 * np.sin(lum * 7.5 + p1)) ** 2.4
     out = (
-        pools * 0.76
-        + (silk_ridges * np.clip(lum * 1.55, 0.0, 1.0) * 0.52 + fold_gleam)[:, :, None] * ridge_rgb[None, None, :]
+        pools * 0.75
+        + (silk_ridges * np.clip(lum * 1.60, 0.0, 1.0) * 0.55)[:, :, None] * ridge_rgb[None, None, :]
     )
     return out * g.wide_mask[:, :, None]
 
@@ -2146,9 +2148,7 @@ def shader_win_znatoki(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
             crown_accum += b * (ray_breath * radial_shimmer)
 
     crown_rgb = crown_accum[:, :, None] * _rgb(1.00, 0.74, 0.22) * 0.85 * g.wide_mask[:, :, None]
-    fw_lum = 0.35 * fireworks[:, :, 0] + 0.45 * fireworks[:, :, 1] + 0.20 * fireworks[:, :, 2]
-    ray_fw_cross = (((crown_accum * fw_lum) ** 1.20) * 1.95)[:, :, None] * _rgb(1.00, 0.96, 0.82) * g.wide_mask[:, :, None]
-    return fireworks + crown_rgb + ray_fw_cross
+    return fireworks + crown_rgb
 
 
 _RNG_RAIN = np.random.default_rng(709)
@@ -2253,10 +2253,10 @@ def shader_crystal_owl(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
     sparkle = 0.45 + 0.55 * (0.5 + 0.5 * np.sin(p1 * 3.0 + _CR_ANG * 4.0)) ** 2.0
     palette = np.array(
         [
-            [1.05, 1.02, 0.96],
-            [1.10, 0.82, 0.30],
-            [0.46, 0.92, 1.12],
-            [1.02, 0.62, 0.94],
+            [1.18, 1.15, 1.08],
+            [1.18, 0.88, 0.36],
+            [0.52, 0.98, 1.18],
+            [1.10, 0.68, 0.98],
         ],
         dtype=np.float32,
     )
@@ -2265,8 +2265,8 @@ def shader_crystal_owl(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
 
     facets = (0.5 + 0.5 * np.cos(12.0 * g.theta + p1)) ** 3.8 * g.ang_env
     chandelier_core = (
-        np.exp(-((g.r / 0.18) ** 2))[:, :, None] * _rgb(1.0, 0.86, 0.52) * 0.95
-        + (facets * np.exp(-g.r / 0.45))[:, :, None] * _rgb(1.0, 0.78, 0.36) * 0.90
+        np.exp(-((g.r / 0.18) ** 2))[:, :, None] * _rgb(1.0, 0.96, 0.82) * 1.25
+        + (facets * np.exp(-g.r / 0.45))[:, :, None] * _rgb(1.0, 0.84, 0.44) * 0.95
     )
     return (sun_bunnies + chandelier_core) * g.wide_mask[:, :, None]
 
@@ -2277,18 +2277,24 @@ def shader_credits_macabre(g: GridGeometry, tau: float, _t: float) -> np.ndarray
     spokes_b = (0.5 + 0.5 * np.cos(8.0 * g.theta + p1 + 0.39)) ** 3.6 * g.ang_env
     arch = np.exp(-(((g.r - 0.55 - 0.08 * np.cos(8.0 * g.theta - p1)) / 0.13) ** 2))
 
-    ov_spokes = spokes_a * spokes_b + 0.85 * ((spokes_a + spokes_b) * arch)
-    spoke_bloom = (ov_spokes ** 1.20) * 1.25
-    spoke_apex = (ov_spokes ** 2.35) * 2.95
-
     field = (
-        spokes_a[:, :, None] * _rgb(0.96, 0.68, 0.20) * 0.82
-        + spokes_b[:, :, None] * _rgb(0.68, 0.22, 0.90) * 0.74
-        + arch[:, :, None] * _rgb(0.94, 0.24, 0.34) * 0.70
-        + spoke_bloom[:, :, None] * _rgb(1.00, 0.84, 0.56)
-        + spoke_apex[:, :, None] * _rgb(1.00, 0.95, 0.78)
+        spokes_a[:, :, None] * _rgb(0.96, 0.68, 0.20) * 0.95
+        + spokes_b[:, :, None] * _rgb(0.68, 0.20, 0.88) * 0.82
+        + arch[:, :, None] * _rgb(0.92, 0.24, 0.32) * 0.78
     )
     return field * g.wide_mask[:, :, None]
+
+
+# ONLY the 7 videos that originally had blown-out white intersection patches at commit ecf7cc8:
+INTERSECTION_GRADIENT_IDS = frozenset({
+    "zarathustra",
+    "correct_3",
+    "music_pause",
+    "correct_1",
+    "minute_60",
+    "blitz_20",
+    "sector_superblitz",
+})
 
 
 VIDEO_SPECS: List[Tuple[str, float, Callable[[GridGeometry, float, float], np.ndarray]]] = [
@@ -2387,6 +2393,7 @@ def render_clip(
         str(tmp_path),
     ])
 
+    use_ix_grad = clip_id in INTERSECTION_GRADIENT_IDS
     t0 = time.monotonic()
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
@@ -2395,7 +2402,7 @@ def render_clip(
             tau = f_idx / float(total_frames)
             t_sec = f_idx / float(fps)
             rgb_f = shader_fn(grid, tau, t_sec)
-            frame_u8 = grid.to_rgb24(rgb_f, f_idx)
+            frame_u8 = grid.to_rgb24(rgb_f, f_idx, intersection_gradient=use_ix_grad)
             proc.stdin.write(frame_u8.tobytes())
         proc.stdin.close()
         proc.stdin = None
@@ -2461,7 +2468,8 @@ def render_contact_sheet(out_jpeg: Path) -> None:
         r_i, c_i = divmod(idx, cols)
         x0 = pad + c_i * (grid.w + pad)
         y0 = pad + r_i * (grid.h + 26 + pad)
-        u8 = grid.to_rgb24(fn(grid, tau, t_s), idx).copy()
+        cid_lbl = lbl.split(" ", 1)[0]
+        u8 = grid.to_rgb24(fn(grid, tau, t_s), idx, intersection_gradient=(cid_lbl in INTERSECTION_GRADIENT_IDS)).copy()
         assert int(u8[0, :, :].max()) == 0 and int(u8[-1, :, :].max()) == 0
         assert int(u8[:, 0, :].max()) == 0 and int(u8[:, -1, :].max()) == 0
         with Image.fromarray(u8, mode="RGB") as tile:
