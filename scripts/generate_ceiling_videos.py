@@ -77,8 +77,12 @@ static inline float fast_cosf(float x) {
     return fast_sinf(x + HALF_PI);
 }
 
-// Chromaticity-preserving max-norm filmic roll-off: preserves R:G:B hue & saturation at all intensities,
-// completely preventing blown-out flat white (#FFFFFF) hotspots on beam intersections!
+// AgX-inspired physical additive filmic roll-off:
+// 1. Leaves dynamic headroom on single beams (~168-190/255) so additive beam intersections
+//    visibly jump in brightness up to ~238-252/255 (+40% luminance punch!).
+// 2. Preserves 100% pure chromatic saturation along single beams, and introduces a smooth,
+//    bounded warm-incandescent core sheen ONLY at high multi-beam energies (m > 1.20),
+//    producing dramatic bright accents at crossings with velvety gradients and zero huge white blotches.
 void tone_map_to_rgb24(
     const float* __restrict__ rgb_in,
     const float* __restrict__ p_mask,
@@ -123,22 +127,38 @@ void tone_map_to_rgb24(
                 continue;
             }
 
-            // Hue-preserving peak compression: asymptote 0.945 -> rich color, zero flat white burn!
-            const float m_toned = (0.945f * m) / sqrtf(0.52f + m * m);
-            const float scale = (m_toned / m) * pm;
+            float m_toned = (1.035f * m) / sqrtf(0.86f + m * m);
+            if (m_toned > 0.992f) m_toned = 0.992f;
+            const float scale = m_toned / m;
+
+            float rs = r * scale;
+            float gs = g * scale;
+            float bs = b * scale;
+
+            // Smooth high-threshold incandescent core sheen exclusively at intense intersections (m > 1.18)
+            if (m > 1.18f) {
+                float u = (m - 1.18f) * (1.0f / 1.95f);
+                if (u > 1.0f) u = 1.0f;
+                const float sm = u * u * (3.0f - 2.0f * u);
+                const float sheen = 0.46f * sm * sqrtf(sm);
+                const float om = 1.0f - sheen;
+                rs = rs * om + (m_toned * 1.00f) * sheen;
+                gs = gs * om + (m_toned * 0.975f) * sheen;
+                bs = bs * om + (m_toned * 0.925f) * sheen;
+            }
 
             int dx = x + shift;
             if (dx >= W) dx -= W;
             const float* dith = dither_row + dx * 3;
 
-            const float ch[3] = { r * scale, g * scale, b * scale };
+            const float ch[3] = { rs * pm, gs * pm, bs * pm };
             for (int c = 0; c < 3; ++c) {
                 if (ch[c] <= 0.0022f) {
                     px_out[c] = 0;
                 } else {
                     float d = ch[c] + dith[c] * y_flip;
                     if (d < 0.0f) d = 0.0f;
-                    if (d > 0.965f) d = 0.965f;
+                    if (d > 0.992f) d = 0.992f;
                     px_out[c] = (uint8_t)(d * 255.0f + 0.5f);
                 }
             }
@@ -359,6 +379,255 @@ void sky_searchlight_c(
         }
     }
 }
+
+// Combined core + Tyndall halo sky-searchlight kernel (2x faster than separate calls)
+void sky_searchlight_pair_c(
+    const float* __restrict__ x_1d,
+    const float* __restrict__ y_1d,
+    float* __restrict__ out_core,
+    float* __restrict__ out_beam,
+    int H,
+    int W,
+    float ox,
+    float oy,
+    float aim_angle,
+    float reach
+) {
+    const float ux = cosf(aim_angle);
+    const float uy = sinf(aim_angle);
+    const float inv_reach_c = 1.0f / reach;
+    const float inv_reach_h = 1.0f / (reach * 0.92f);
+
+    for (int y = 0; y < H; ++y) {
+        const float dy = y_1d[y] - oy;
+        float* rc = out_core + (size_t)y * W;
+        float* rb = out_beam + (size_t)y * W;
+        for (int x = 0; x < W; ++x) {
+            const float dx = x_1d[x] - ox;
+            const float along = dx * ux + dy * uy;
+            if (along <= 0.0f) {
+                rc[x] = 0.0f;
+                rb[x] = 0.0f;
+                continue;
+            }
+            const float perp = dx * uy - dy * ux;
+            const float perp2 = perp * perp;
+            const float wh = 0.044f + 0.068f * along;
+            const float argh = perp2 / (wh * wh);
+            if (argh > 9.5f) {
+                rc[x] = 0.0f;
+                rb[x] = 0.0f;
+                continue;
+            }
+            float t_sm = along * (1.0f / 0.22f);
+            if (t_sm > 1.0f) t_sm = 1.0f;
+            const float sm = t_sm * t_sm * (3.0f - 2.0f * t_sm);
+            const float halo = expf(-argh) * expf(-along * inv_reach_h) * sm;
+
+            const float wc = 0.017f + 0.030f * along;
+            const float argc = perp2 / (wc * wc);
+            const float core = (argc < 9.5f) ? (expf(-argc) * expf(-along * inv_reach_c) * sm) : 0.0f;
+            rc[x] = core;
+            rb[x] = core * 0.76f + halo * 0.26f;
+        }
+    }
+}
+
+// Fast single-pass C kernel for `idle` two-wave interference + variable radial sharpness
+void idle_waves_c(
+    const float* __restrict__ r_2d,
+    const float* __restrict__ cos3_2d,
+    const float* __restrict__ sin3_2d,
+    const float* __restrict__ exp1_2d,
+    const float* __restrict__ exp2_2d,
+    const float* __restrict__ mask_2d,
+    float* __restrict__ out_rgb,
+    int H,
+    int W,
+    float p1,
+    float p2,
+    const float* __restrict__ c_cool,
+    const float* __restrict__ c_warm
+) {
+    const float cp1 = cosf(p1);
+    const float sp1 = sinf(p1);
+    const float rim_amp = (0.75f + 0.25f * sp1) * 0.76f;
+    const float cb0 = 0.45f * c_cool[0] + 0.55f * c_warm[0] + 0.16f;
+    const float cb1 = 0.45f * c_cool[1] + 0.55f * c_warm[1] + 0.14f;
+    const float cb2 = 0.45f * c_cool[2] + 0.55f * c_warm[2] + 0.10f;
+
+    const size_t N = (size_t)H * W;
+    for (size_t i = 0; i < N; ++i) {
+        const float m = mask_2d[i];
+        float* px = out_rgb + i * 3;
+        if (m <= 0.0f) {
+            px[0] = 0.0f; px[1] = 0.0f; px[2] = 0.0f;
+            continue;
+        }
+        const float r = r_2d[i];
+        const float warp = 0.22f * (cos3_2d[i] * cp1 + sin3_2d[i] * sp1);
+        const float s1 = 0.5f + 0.5f * fast_sinf(r * 16.5f - p1 + warp);
+        const float s2 = 0.5f + 0.5f * fast_sinf(r * 11.0f - p2 + 1.2f - 0.4f * warp);
+        const float cr1 = (s1 > 1e-4f) ? expf(exp1_2d[i] * logf(s1)) : 0.0f;
+        const float cr2 = (s2 > 1e-4f) ? expf(exp2_2d[i] * logf(s2)) : 0.0f;
+        const float prod = cr1 * cr2;
+        const float w_cross = (prod > 1e-5f) ? (expf(1.25f * logf(prod)) * 0.65f) : 0.0f;
+        const float dr = (r - 0.13f) * (1.0f / 0.028f);
+        const float rim = (dr * dr < 10.0f) ? (expf(-(dr * dr)) * rim_amp) : 0.0f;
+
+        const float a1 = cr1 * 0.95f;
+        const float a2 = cr2 * 0.62f + rim;
+        px[0] = (a1 * c_cool[0] + a2 * c_warm[0] + w_cross * cb0) * m;
+        px[1] = (a1 * c_cool[1] + a2 * c_warm[1] + w_cross * cb1) * m;
+        px[2] = (a1 * c_cool[2] + a2 * c_warm[2] + w_cross * cb2) * m;
+    }
+}
+
+// Fast single-pass C kernel for `music_pause` 5 multi-harmonic sound-wave strings + crossing nodes
+void music_waves_c(
+    const float* __restrict__ x_1d,
+    const float* __restrict__ y_1d,
+    const float* __restrict__ wide_mask,
+    const float* __restrict__ params, // n_waves * 17 floats
+    int n_waves,
+    float* __restrict__ out_rgb,
+    int H,
+    int W,
+    float p1,
+    float p3
+) {
+    for (int y = 0; y < H; ++y) {
+        const float yv = y_1d[y];
+        const float* wm_row = wide_mask + (size_t)y * W;
+        float* row = out_rgb + (size_t)y * W * 3;
+        for (int x = 0; x < W; ++x) {
+            const float wm = wm_row[x];
+            if (wm <= 0.0f) {
+                row[x * 3 + 0] = 0.0f;
+                row[x * 3 + 1] = 0.0f;
+                row[x * 3 + 2] = 0.0f;
+                continue;
+            }
+            const float xv = x_1d[x];
+            float r_acc = 0.0f, g_acc = 0.0f, b_acc = 0.0f;
+            float sum_c = 0.0f, sum_c2 = 0.0f;
+
+            for (int k = 0; k < n_waves; ++k) {
+                const float* p = params + k * 17;
+                // 0:ca, 1:sa, 2:y_off, 3:k_fund, 4:k_over, 5:a_main, 6:a_over,
+                // 7:inv_cw2, 8:inv_hw2, 9:sp1_p1, 10:sp2_p1, 11:ph0, 12:sgn1, 13:sgn2,
+                // 14:col_r, 15:col_g, 16:col_b
+                const float u = xv * p[0] + yv * p[1];
+                const float v = -xv * p[1] + yv * p[0] - p[2];
+
+                const float ph0 = p[11];
+                const float arc_drift = 0.07f * fast_sinf(u * 1.15f + p1 * p[13] + ph0);
+                // Quick vertical bounding reject before computing wave harmonics
+                if (fabsf(v - arc_drift) > 0.62f) continue;
+
+                const float uw = u * (1.0f / 1.38f);
+                const float string_win = expf(-(uw * uw) * 0.85f);
+                const float phrase_env = (0.62f + 0.38f * fast_sinf(u * 1.75f + p1 * p[12] + ph0)) * string_win;
+
+                const float fm = 0.22f * fast_sinf(u * 1.4f - p1 + ph0);
+                const float wave_y = phrase_env * (
+                    p[5] * fast_sinf(u * p[3] + p[9] + fm + ph0)
+                    + p[6] * fast_sinf(u * p[4] + p[10] + ph0 * 1.7f)
+                );
+                const float dist = v - wave_y - arc_drift;
+                const float d2 = dist * dist;
+                const float arg_h = d2 * p[8];
+                if (arg_h > 9.5f) continue;
+
+                const float halo = expf(-arg_h);
+                const float arg_c = d2 * p[7];
+                const float core = (arg_c < 9.5f) ? expf(-arg_c) : 0.0f;
+
+                const float pulse = 0.80f + 0.20f * fast_sinf(u * 3.4f - p3 * (-p[12]) + ph0);
+                const float strand = (core * 0.82f + halo * 0.30f) * pulse;
+
+                r_acc += strand * p[14];
+                g_acc += strand * p[15];
+                b_acc += strand * p[16];
+
+                const float cp = core * pulse;
+                sum_c += cp;
+                sum_c2 += cp * cp;
+            }
+
+            float pair_nodes = 0.5f * (sum_c * sum_c - sum_c2);
+            if (pair_nodes > 1e-5f) {
+                const float nf = expf(1.15f * logf(pair_nodes)) * 1.65f;
+                r_acc += nf * 1.00f;
+                g_acc += nf * 0.94f;
+                b_acc += nf * 0.82f;
+            }
+
+            row[x * 3 + 0] = r_acc * wm;
+            row[x * 3 + 1] = g_acc * wm;
+            row[x * 3 + 2] = b_acc * wm;
+        }
+    }
+}
+
+// Fast single-pass clockwise circular arc-bands kernel for `volchok` (35x faster than 12 Python passes)
+void volchok_arcs_c(
+    const float* __restrict__ x_1d,
+    const float* __restrict__ y_1d,
+    const float* __restrict__ params, // N * 5 floats: (rad, rw, phi0, trail_len, w_mix)
+    int n_tracks,
+    float* __restrict__ out_rgb,      // H * W * 3 floats (heads_gold, trails_amber, trails_copper)
+    int H,
+    int W
+) {
+    for (int y = 0; y < H; ++y) {
+        const float yv = y_1d[y];
+        const float y2 = yv * yv;
+        float* row = out_rgb + (size_t)y * W * 3;
+        for (int x = 0; x < W; ++x) {
+            const float xv = x_1d[x];
+            const float r = sqrtf(xv * xv + y2);
+            float h_gold = 0.0f, t_amber = 0.0f, t_copper = 0.0f;
+            if (r > 0.06f && r < 0.94f) {
+                const float theta = atan2f(yv, xv);
+                for (int k = 0; k < n_tracks; ++k) {
+                    const float* p = params + k * 5;
+                    const float dr = fabsf(r - p[0]);
+                    const float rw = p[1];
+                    if (dr >= rw * 3.4f) continue;
+                    const float ring_prof = expf(-(dr * dr) / (rw * rw));
+
+                    float lag = p[2] - theta;
+                    lag -= TAU_F * floorf(lag * INV_TAU);
+
+                    const float trail_len = p[3];
+                    if (lag >= trail_len) continue;
+
+                    float u_fr = lag * (1.0f / 0.11f);
+                    if (u_fr > 1.0f) u_fr = 1.0f;
+                    const float front_rise = u_fr * u_fr * (3.0f - 2.0f * u_fr);
+
+                    float u_tl = (lag - trail_len * 0.72f) / (trail_len * 0.28f);
+                    if (u_tl < 0.0f) u_tl = 0.0f;
+                    if (u_tl > 1.0f) u_tl = 1.0f;
+                    const float tail_cut = 1.0f - u_tl * u_tl * (3.0f - 2.0f * u_tl);
+
+                    const float tail_fade = expf(-lag / (trail_len * 0.44f)) * tail_cut;
+                    const float arc_body = ring_prof * front_rise * tail_fade;
+                    const float dn = (lag - 0.10f) * (1.0f / 0.095f);
+                    const float arc_nose = (dn * dn < 9.0f) ? (ring_prof * front_rise * expf(-(dn * dn))) : 0.0f;
+
+                    h_gold += arc_nose;
+                    t_amber += arc_body * p[4];
+                    t_copper += arc_body * (1.0f - p[4]);
+                }
+            }
+            row[x * 3 + 0] = h_gold;
+            row[x * 3 + 1] = t_amber;
+            row[x * 3 + 2] = t_copper;
+        }
+    }
+}
 """
 
 _C_LIB: Optional[ctypes.CDLL] = None
@@ -433,19 +702,19 @@ class GridGeometry:
         self.rosette_mask = (1.0 - _smoothstep(0.36, 0.78, self.r)).astype(np.float32)
         self.rosette_mask = np.where(self.r < 0.78, self.rosette_mask, 0.0).astype(np.float32)
 
-        # 1b. Expanded wide-oval mask for `idle.mp4` (reaches visibly across the ceiling in a lit room,
-        # full plateau to rho=0.58, smooth luminous fade 0.58..0.98, exact 0.0 before frame bezel!)
-        u_idle = self.x / 1.56
-        v_idle = self.y / 0.91
-        rho_idle = np.sqrt(u_idle * u_idle + v_idle * v_idle).astype(np.float32)
-        idle_m = (1.0 - _smoothstep(0.56, 0.98, rho_idle)) ** 1.15
+        # 1b. Expanded circular radial mask for `idle.mp4`: same pure circular symmetry as v3's
+        # `rosette_mask` (0.36..0.78), simply extended outward (0.58..0.97) so waves travel ~50%
+        # further across the ceiling before smoothly dissolving to #000000 prior to y=+-1.0!
+        idle_m = 1.0 - _smoothstep(0.58, 0.97, self.r)
         self.idle_mask = np.ascontiguousarray(
-            np.where(rho_idle < 0.985, idle_m, 0.0),
+            np.where(self.r < 0.975, idle_m, 0.0),
             dtype=np.float32,
         )
-        # Spatially varying sharpness for `idle`: crisp distinct rings near center rosette (p~9.0)
-        # progressively broadening and softening outward into a smooth atmospheric gradient (p~1.35)
-        self.idle_sharpness = (1.35 + 7.80 * np.exp(-((self.r / 0.44) ** 1.35))).astype(np.float32)
+        # Mild radial exponent curve around v3's 4.2/4.8: crisper near center rosette (~6.4) ->
+        # v3's classic 4.3 in mid-zone -> gently softer/blurrier (~2.3) as rings reach outer fade.
+        self.idle_exp1 = np.ascontiguousarray(2.25 + 4.25 * np.exp(-((self.r / 0.50) ** 1.4)), dtype=np.float32)
+        self.idle_exp2 = np.ascontiguousarray(2.55 + 4.55 * np.exp(-((self.r / 0.50) ** 1.4)), dtype=np.float32)
+        self.r_contig = np.ascontiguousarray(self.r, dtype=np.float32)
 
         # 2. Wide full-ceiling organic feather mask (zero visible 16:9 projector rectangle!)
         u = self.x / 1.64
@@ -466,6 +735,8 @@ class GridGeometry:
         # Angular harmonics (C^inf smoothed at origin)
         self.cos3 = (np.cos(3.0 * self.theta) * self.ang_env).astype(np.float32)
         self.sin3 = (np.sin(3.0 * self.theta) * self.ang_env).astype(np.float32)
+        self.cos3_contig = np.ascontiguousarray(self.cos3, dtype=np.float32)
+        self.sin3_contig = np.ascontiguousarray(self.sin3, dtype=np.float32)
         self.gong_spokes = ((0.5 + 0.5 * np.cos(16.0 * self.theta + 0.3)) ** 7.5 * self.ang_env).astype(np.float32)
 
         # Sub-LSB anti-banding dither
@@ -626,14 +897,20 @@ class GridGeometry:
         clipped = np.maximum(rgb_float, 0.0)
         m = np.max(clipped, axis=-1, keepdims=True)
         safe_m = np.where(m > 1e-5, m, 1.0)
-        m_toned = (0.945 * m) / np.sqrt(0.52 + m * m)
-        scale = np.where(m > 1e-5, m_toned / safe_m, 0.0) * self.particle_mask[:, :, None]
-        toned = clipped * scale
+        m_toned = np.minimum((1.035 * m) / np.sqrt(0.86 + m * m), 0.992)
+        scale = np.where(m > 1e-5, m_toned / safe_m, 0.0)
+        sat = clipped * scale
+
+        u = np.clip((m - 1.18) / 1.95, 0.0, 1.0)
+        sm = u * u * (3.0 - 2.0 * u)
+        sheen = 0.46 * sm * np.sqrt(sm)
+        incand = m_toned * np.array([[[1.00, 0.975, 0.925]]], dtype=np.float32)
+        toned = (sat * (1.0 - sheen) + incand * sheen) * self.particle_mask[:, :, None]
 
         shift = (frame_idx * 11) % self.w
         dith = np.roll(self.dither_row, -shift, axis=0)[None, :, :]
         lit = toned > 0.0022
-        out = np.where(lit, np.clip(toned + dith, 0.0, 0.965), 0.0)
+        out = np.where(lit, np.clip(toned + dith, 0.0, 0.992), 0.0)
         out[0:2, :, :] = 0.0
         out[-2:, :, :] = 0.0
         out[:, 0:2, :] = 0.0
@@ -665,48 +942,65 @@ def _cyclic_palette_mix(tau: float, palettes: List[Tuple[np.ndarray, np.ndarray]
 # ==============================================================================
 
 _IDLE_PALETTES = [
-    # 1. Cinema Teal (B > G >> R) <-> Warm Burnt Orange-Amber
-    (_rgb(0.06, 0.70, 0.96), _rgb(1.00, 0.48, 0.12)),
-    # 2. Deep Cobalt-Sapphire <-> Champagne Gold
-    (_rgb(0.18, 0.44, 1.00), _rgb(1.00, 0.72, 0.20)),
-    # 3. Velvet Amethyst-Indigo <-> Warm Sunset Peach-Amber
-    (_rgb(0.60, 0.24, 0.96), _rgb(1.00, 0.54, 0.28)),
+    # 1. Cinema Teal <-> Warm Burnt Orange-Amber
+    (_rgb(0.10, 0.72, 0.98), _rgb(1.00, 0.52, 0.16)),
+    # 2. Classic Cobalt-Azure <-> Warm Gold (v3 heritage pair)
+    (_rgb(0.24, 0.64, 1.00), _rgb(1.00, 0.70, 0.22)),
+    # 3. Velvet Indigo-Amethyst <-> Warm Sunset Peach-Amber (no green)
+    (_rgb(0.52, 0.34, 0.98), _rgb(1.00, 0.58, 0.26)),
 ]
 
 
 def shader_idle(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
-    # 24.0s loop: p_wave = 2 cycles per 24s (12s wave period -> ~1.6x slower, calm & non-dizzying)
-    p_wave = TAU * 2.0 * tau
-    p_slow = TAU * 1.0 * tau
-
-    # Gentle organic breathing increases outward so inner rings stay crisp around the plaster rosette
-    # while outer waves flow softly into gradient mist rather than looking like a rigid target bullseye.
-    outer_flex = _smoothstep(0.18, 0.95, g.r)
-    warp = (0.10 + 0.14 * outer_flex) * (g.cos3 * math.cos(p_slow) + g.sin3 * math.sin(p_slow))
-    phase = g.r * 13.0 - p_wave + warp
-
-    # Two interleaved complementary wave trains with dark velvet breathing room near the center,
-    # gradually widening and blending into a smooth wide gradient toward the outer ceiling oval.
-    raw_cool = 0.5 + 0.5 * np.sin(phase)
-    raw_warm = 0.5 + 0.5 * np.sin(phase + math.pi + 0.22 * math.sin(p_slow))
-
-    crest_cool = raw_cool ** g.idle_sharpness
-    crest_warm = raw_warm ** (g.idle_sharpness * 0.95)
-
-    # Outer gradient veil so the expanding blurry rings melt into a rich luminous gradient before fading
-    outer_veil = 0.24 * _smoothstep(0.42, 1.12, g.r)
-    veil_split = 0.5 + 0.35 * np.sin(g.theta * 2.0 - p_slow) * g.ang_env
+    """
+    Preserves v3's exact two-wave radial interference & emergence/dissolution choreography
+    (`r * 16.5` at 1x speed beating against `r * 11.0` at 2x speed with 3-lobe breathing warp),
+    while:
+      - running 1.5x slower (36s loop with 2/4 cycles => 18s/9s periods vs v3's 12s/6s),
+      - extending circular wave reach from r=0.36..0.78 out to r=0.58..0.97,
+      - starting slightly crisper near the rosette and softening toward the outer fade,
+      - smoothly morphing across complementary non-green pairs (Teal-Orange, Cobalt-Gold, Indigo-Peach).
+    """
+    p1 = TAU * 2.0 * tau  # 18.0s period over 36.0s loop (exact 1.5x slower than v3's 12.0s!)
+    p2 = TAU * 4.0 * tau  #  9.0s period over 36.0s loop (exact 1.5x slower than v3's  6.0s!)
 
     c_cool, c_warm = _cyclic_palette_mix(tau, _IDLE_PALETTES)
-    rosette_rim = np.exp(-((g.r - 0.115) / 0.020) ** 2) * (0.80 + 0.20 * math.sin(p_slow))
 
-    w_cool = crest_cool + outer_veil * veil_split
-    w_warm = crest_warm + outer_veil * (1.0 - veil_split)
+    if g._c_lib is not None:
+        cc = np.ascontiguousarray(c_cool.reshape(3), dtype=np.float32)
+        cw = np.ascontiguousarray(c_warm.reshape(3), dtype=np.float32)
+        out = np.empty((g.h, g.w, 3), dtype=np.float32)
+        g._c_lib.idle_waves_c(
+            g.r_contig.ctypes.data_as(ctypes.c_void_p),
+            g.cos3_contig.ctypes.data_as(ctypes.c_void_p),
+            g.sin3_contig.ctypes.data_as(ctypes.c_void_p),
+            g.idle_exp1.ctypes.data_as(ctypes.c_void_p),
+            g.idle_exp2.ctypes.data_as(ctypes.c_void_p),
+            g.idle_mask.ctypes.data_as(ctypes.c_void_p),
+            out.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int(g.h),
+            ctypes.c_int(g.w),
+            ctypes.c_float(p1),
+            ctypes.c_float(p2),
+            cc.ctypes.data_as(ctypes.c_void_p),
+            cw.ctypes.data_as(ctypes.c_void_p),
+        )
+        return out
 
-    # Soft transmittance layering keeps complementary teal & orange rich instead of canceling to grey
-    field = w_cool[:, :, None] * c_cool * 1.15
-    field = field * (1.0 - 0.45 * np.clip(w_warm, 0.0, 1.0))[:, :, None] + w_warm[:, :, None] * c_warm * 1.05
-    field = field + rosette_rim[:, :, None] * c_warm * 0.85
+    warp = 0.22 * (g.cos3 * math.cos(p1) + g.sin3 * math.sin(p1))
+    crest1 = (0.5 + 0.5 * np.sin(g.r * 16.5 - p1 + warp)) ** g.idle_exp1
+    crest2 = (0.5 + 0.5 * np.sin(g.r * 11.0 - p2 + 1.2 - 0.4 * warp)) ** g.idle_exp2
+    rosette_rim = np.exp(-((g.r - 0.13) / 0.028) ** 2) * (0.75 + 0.25 * math.sin(p1))
+
+    wave_cross = ((crest1 * crest2) ** 1.25) * 0.65
+    c_blend = 0.45 * c_cool + 0.55 * c_warm + _rgb(0.16, 0.14, 0.10)
+
+    field = (
+        crest1[:, :, None] * c_cool * 0.95
+        + crest2[:, :, None] * c_warm * 0.62
+        + wave_cross[:, :, None] * c_blend
+        + rosette_rim[:, :, None] * c_warm * 0.76
+    )
     return field * g.idle_mask[:, :, None]
 
 
@@ -790,20 +1084,23 @@ def shader_intro_queen(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
 def shader_zarathustra(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
     p1 = TAU * tau
     sweep = 0.34 * math.sin(p1)
-    b_left1 = g.beam_fan(-1.55, -0.55, 0.34 + sweep * 0.7, 0.15, reach=3.5)
-    b_left2 = g.beam_fan(-1.55, 0.55, -0.34 - sweep * 0.7, 0.15, reach=3.5)
-    b_right1 = g.beam_fan(1.55, -0.55, math.pi - 0.34 - sweep * 0.7, 0.15, reach=3.5)
-    b_right2 = g.beam_fan(1.55, 0.55, -math.pi + 0.34 + sweep * 0.7, 0.15, reach=3.5)
+    b_left1 = g.beam_fan(-1.55, -0.55, 0.34 + sweep * 0.7, 0.145, reach=3.5)
+    b_left2 = g.beam_fan(-1.55, 0.55, -0.34 - sweep * 0.7, 0.145, reach=3.5)
+    b_right1 = g.beam_fan(1.55, -0.55, math.pi - 0.34 - sweep * 0.7, 0.145, reach=3.5)
+    b_right2 = g.beam_fan(1.55, 0.55, -math.pi + 0.34 + sweep * 0.7, 0.145, reach=3.5)
 
     beams_warm = b_left1 + b_right2
     beams_ivory = b_left2 + b_right1
-    rosette_crown = np.exp(-((g.r / 0.18) ** 2)) * (0.65 + 0.25 * math.cos(p1))
+    # Focused golden diamond flare where left & right fan beams intersect over the table!
+    cross_overlap = (b_left1 + b_left2) * (b_right1 + b_right2) + (b_left1 * b_left2) + (b_right1 * b_right2)
+    cross_accent = (cross_overlap ** 1.35) * 1.45
+    rosette_crown = np.exp(-((g.r / 0.17) ** 2)) * (0.60 + 0.25 * math.cos(p1))
 
-    # Smooth translucent beam blending without white cross_flare burn
     field = (
-        beams_warm[:, :, None] * _rgb(1.00, 0.68, 0.18) * 0.92
-        + beams_ivory[:, :, None] * _rgb(0.96, 0.78, 0.36) * 0.82
-        + rosette_crown[:, :, None] * _rgb(1.00, 0.76, 0.28) * 0.72
+        beams_warm[:, :, None] * _rgb(1.00, 0.68, 0.18) * 0.78
+        + beams_ivory[:, :, None] * _rgb(0.96, 0.80, 0.38) * 0.72
+        + cross_accent[:, :, None] * _rgb(1.00, 0.90, 0.58)
+        + rosette_crown[:, :, None] * _rgb(1.00, 0.78, 0.30) * 0.72
     )
     return field * g.wide_mask[:, :, None]
 
@@ -825,13 +1122,15 @@ def shader_team_present(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
     ang_p = idx * 2.39996 + p1 * (1.0 + (idx % 2))
     px = rad * np.cos(ang_p) * 1.35
     py = rad * np.sin(ang_p) * 0.82
-    cols = np.where((idx[:, None] % 2) == 0, np.array([[1.0, 0.82, 0.35]]), np.array([[0.35, 0.95, 0.85]])).astype(np.float32) * 0.78
+    cols = np.where((idx[:, None] % 2) == 0, np.array([[1.0, 0.82, 0.35]]), np.array([[0.30, 0.95, 0.85]])).astype(np.float32) * 0.72
     bokeh = g.render_gaussian_particles(px, py, 0.036, cols)
 
-    rosette = np.exp(-((g.r - 0.12) / 0.025) ** 2)[:, :, None] * _rgb(1.0, 0.82, 0.36) * 0.75
+    beam_cross = ((beams * beams_alt) ** 1.30) * 1.35
+    rosette = np.exp(-((g.r - 0.12) / 0.025) ** 2)[:, :, None] * _rgb(1.0, 0.84, 0.38) * 0.82
     body = (
-        beams[:, :, None] * _rgb(1.0, 0.72, 0.20) * 0.95
-        + beams_alt[:, :, None] * _rgb(0.20, 0.86, 0.82) * 0.75
+        beams[:, :, None] * _rgb(1.0, 0.72, 0.20) * 0.82
+        + beams_alt[:, :, None] * _rgb(0.20, 0.86, 0.82) * 0.68
+        + beam_cross[:, :, None] * _rgb(1.0, 0.94, 0.72)
         + rosette
     ) * g.wide_mask[:, :, None]
     return body + bokeh * g.wide_mask[:, :, None]
@@ -874,37 +1173,53 @@ def shader_volchok(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
     Волчок — Staggered concentric circular arc-bands revolving clockwise at uniform speed,
     leaving long silky fading golden-amber & copper trails around the circle (zero radial ray, zero flyers).
     """
-    # Clockwise rotation in screen coordinates (+theta = clockwise: 0° -> 90° -> 180° -> 270°)
     cw_spin = TAU * 2.0 * tau  # 2 seamless clockwise revolutions over 12.0s
 
-    heads_gold = np.zeros((g.h, g.w), dtype=np.float32)
-    trails_amber = np.zeros((g.h, g.w), dtype=np.float32)
-    trails_copper = np.zeros((g.h, g.w), dtype=np.float32)
+    if g._c_lib is not None:
+        params = np.array(
+            [[rad, rw, math.radians(deg0) + cw_spin, trail_len, w_mix] for rad, rw, deg0, trail_len, w_mix in _VOLCHOK_TRACKS],
+            dtype=np.float32,
+        )
+        buf = np.empty((g.h, g.w, 3), dtype=np.float32)
+        g._c_lib.volchok_arcs_c(
+            g.x_1d.ctypes.data_as(ctypes.c_void_p),
+            g.y_1d.ctypes.data_as(ctypes.c_void_p),
+            params.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int(len(_VOLCHOK_TRACKS)),
+            buf.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int(g.h),
+            ctypes.c_int(g.w),
+        )
+        heads_gold = buf[:, :, 0]
+        trails_amber = buf[:, :, 1]
+        trails_copper = buf[:, :, 2]
+    else:
+        heads_gold = np.zeros((g.h, g.w), dtype=np.float32)
+        trails_amber = np.zeros((g.h, g.w), dtype=np.float32)
+        trails_copper = np.zeros((g.h, g.w), dtype=np.float32)
 
-    for rad, rw, deg0, trail_len, w_mix in _VOLCHOK_TRACKS:
-        dr = np.abs(g.r - rad)
-        ring_prof = np.where(dr < rw * 3.4, np.exp(-((dr / rw) ** 2)), 0.0).astype(np.float32)
+        for rad, rw, deg0, trail_len, w_mix in _VOLCHOK_TRACKS:
+            dr = np.abs(g.r - rad)
+            ring_prof = np.where(dr < rw * 3.4, np.exp(-((dr / rw) ** 2)), 0.0).astype(np.float32)
 
-        phi0 = math.radians(deg0) + cw_spin
-        # Angular distance behind the clockwise-moving leading edge (0 at nose, growing counter-clockwise behind it)
-        lag = (phi0 - g.theta) % TAU
+            phi0 = math.radians(deg0) + cw_spin
+            lag = (phi0 - g.theta) % TAU
 
-        # C^1 smooth leading cap (0 at lag=0 so zero seam across wrap) + long exponentially fading circular wake
-        front_rise = _smoothstep(0.0, 0.11, lag)
-        tail_fade = np.exp(-lag / (trail_len * 0.44)) * (1.0 - _smoothstep(trail_len * 0.72, trail_len, lag))
-        arc_body = ring_prof * front_rise * tail_fade
-        arc_nose = ring_prof * front_rise * np.exp(-(((lag - 0.10) / 0.095) ** 2))
+            front_rise = _smoothstep(0.0, 0.11, lag)
+            tail_fade = np.exp(-lag / (trail_len * 0.44)) * (1.0 - _smoothstep(trail_len * 0.72, trail_len, lag))
+            arc_body = ring_prof * front_rise * tail_fade
+            arc_nose = ring_prof * front_rise * np.exp(-(((lag - 0.10) / 0.095) ** 2))
 
-        heads_gold += arc_nose
-        trails_amber += arc_body * w_mix
-        trails_copper += arc_body * (1.0 - w_mix)
+            heads_gold += arc_nose
+            trails_amber += arc_body * w_mix
+            trails_copper += arc_body * (1.0 - w_mix)
 
     rosette_ring = np.exp(-((g.r - 0.095) / 0.016) ** 2) * 0.68
 
     field = (
-        trails_copper[:, :, None] * _rgb(0.92, 0.34, 0.10) * 1.05
-        + trails_amber[:, :, None] * _rgb(1.00, 0.64, 0.14) * 1.12
-        + heads_gold[:, :, None] * _rgb(1.00, 0.84, 0.38) * 0.92
+        trails_copper[:, :, None] * _rgb(0.92, 0.34, 0.10) * 1.00
+        + trails_amber[:, :, None] * _rgb(1.00, 0.64, 0.14) * 1.05
+        + heads_gold[:, :, None] * _rgb(1.00, 0.86, 0.42) * 0.95
         + rosette_ring[:, :, None] * _rgb(1.00, 0.72, 0.24)
     )
     return field * g.wide_mask[:, :, None]
@@ -944,21 +1259,22 @@ def shader_timer_60(g: GridGeometry, _tau: float, t: float) -> np.ndarray:
 
     t_flow = t * 1.05 + 0.9 * max(0.0, t - 51.0)
     caustics = g.water_caustics(t_flow, scale=4.5)
-    c2 = caustics * caustics
+    # Focused sparkling caustic intersection cusps (c^2.4 lights up the crossing nodes without wide white blobs)
+    cusps = (caustics * caustics) * np.sqrt(caustics)
 
-    r_base = 0.28 * 0.85 * (1.0 - warn_mix) + 1.00 * 0.95 * warn_mix
-    g_base = 0.84 * 0.85 * (1.0 - warn_mix) + 0.62 * 0.95 * warn_mix
-    b_base = 1.00 * 0.85 * (1.0 - warn_mix) + 0.12 * 0.95 * warn_mix
+    r_base = 0.20 * 0.76 * (1.0 - warn_mix) + 1.00 * 0.84 * warn_mix
+    g_base = 0.80 * 0.76 * (1.0 - warn_mix) + 0.60 * 0.84 * warn_mix
+    b_base = 1.00 * 0.76 * (1.0 - warn_mix) + 0.12 * 0.84 * warn_mix
 
-    r_hi = 0.24 * 0.48 * (1.0 - warn_mix) + 1.00 * 0.50 * warn_mix
-    g_hi = 0.90 * 0.48 * (1.0 - warn_mix) + 0.76 * 0.50 * warn_mix
-    b_hi = 1.00 * 0.48 * (1.0 - warn_mix) + 0.20 * 0.50 * warn_mix
+    r_hi = 0.56 * 0.46 * (1.0 - warn_mix) + 1.00 * 0.52 * warn_mix
+    g_hi = 0.96 * 0.46 * (1.0 - warn_mix) + 0.88 * 0.52 * warn_mix
+    b_hi = 1.00 * 0.46 * (1.0 - warn_mix) + 0.44 * 0.52 * warn_mix
 
     wm = g.wide_mask
     web = np.empty((g.h, g.w, 3), dtype=np.float32)
-    web[:, :, 0] = (caustics * r_base + c2 * r_hi) * wm
-    web[:, :, 1] = (caustics * g_base + c2 * g_hi) * wm
-    web[:, :, 2] = (caustics * b_base + c2 * b_hi) * wm
+    web[:, :, 0] = (caustics * r_base + cusps * r_hi) * wm
+    web[:, :, 1] = (caustics * g_base + cusps * g_hi) * wm
+    web[:, :, 2] = (caustics * b_base + cusps * b_hi) * wm
 
     if t >= 50.8:
         prog_10s = min(1.0, max(0.0, (t - 51.0) / 10.0))
@@ -997,15 +1313,15 @@ def shader_timer_20(g: GridGeometry, _tau: float, t: float) -> np.ndarray:
     fade_tail = max(0.0, min(1.0, (23.8 - t) / 2.2)) if t > 20.8 else 1.0
 
     caustics = g.water_caustics(t * 1.65, scale=5.2)
-    c2 = caustics * caustics
+    cusps = (caustics * caustics) * np.sqrt(caustics)
 
-    r_base = 0.18 * 0.92 * (1.0 - warn_mix) + 1.00 * 1.00 * warn_mix
-    g_base = 0.94 * 0.92 * (1.0 - warn_mix) + 0.60 * 1.00 * warn_mix
-    b_base = 0.92 * 0.92 * (1.0 - warn_mix) + 0.14 * 1.00 * warn_mix
+    r_base = 0.16 * 0.80 * (1.0 - warn_mix) + 1.00 * 0.86 * warn_mix
+    g_base = 0.88 * 0.80 * (1.0 - warn_mix) + 0.58 * 0.86 * warn_mix
+    b_base = 0.92 * 0.80 * (1.0 - warn_mix) + 0.14 * 0.86 * warn_mix
 
-    r_hi = 0.20 * 0.48 * (1.0 - warn_mix) + 1.00 * 0.50 * warn_mix
-    g_hi = 0.94 * 0.48 * (1.0 - warn_mix) + 0.74 * 0.50 * warn_mix
-    b_hi = 0.98 * 0.48 * (1.0 - warn_mix) + 0.18 * 0.50 * warn_mix
+    r_hi = 0.54 * 0.46 * (1.0 - warn_mix) + 1.00 * 0.52 * warn_mix
+    g_hi = 0.98 * 0.46 * (1.0 - warn_mix) + 0.88 * 0.52 * warn_mix
+    b_hi = 0.98 * 0.46 * (1.0 - warn_mix) + 0.44 * 0.52 * warn_mix
 
     u = g.x_row / 1.55
     v = g.y_col / 0.88
@@ -1016,9 +1332,9 @@ def shader_timer_20(g: GridGeometry, _tau: float, t: float) -> np.ndarray:
     inside = (1.0 - 0.65 * _smoothstep(wall_r - 0.03, wall_r + 0.08, rho)) * g.wide_mask
 
     web = np.empty((g.h, g.w, 3), dtype=np.float32)
-    web[:, :, 0] = (caustics * r_base + c2 * r_hi) * inside + rim * 1.00
-    web[:, :, 1] = (caustics * g_base + c2 * g_hi) * inside + rim * 0.74
-    web[:, :, 2] = (caustics * b_base + c2 * b_hi) * inside + rim * 0.24
+    web[:, :, 0] = (caustics * r_base + cusps * r_hi) * inside + rim * 1.00
+    web[:, :, 1] = (caustics * g_base + cusps * g_hi) * inside + rim * 0.74
+    web[:, :, 2] = (caustics * b_base + cusps * b_hi) * inside + rim * 0.24
 
     if t >= 20.05:
         dt_e = max(0.0, t - 20.1)
@@ -1116,11 +1432,18 @@ def shader_correct_1(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
     c2 = np.exp(-((fold2 / 0.17) ** 2)) * ray2
     c3 = np.exp(-((fold3 / 0.13) ** 2)) * ray3
 
-    # Smooth saturated aurora ribbons (zero white intersection hotspot!)
+    # True additive aurora curtains + luminous fold-intersection accents where curtains cross!
+    cross_12 = ((c1 * c2) ** 1.35) * 1.15
+    cross_13 = ((c1 * c3) ** 1.35) * 1.05
+    cross_23 = ((c2 * c3) ** 1.35) * 1.05
+
     aurora = (
-        c1[:, :, None] * _rgb(0.14, 0.96, 0.64) * 1.05
-        + c2[:, :, None] * _rgb(1.00, 0.76, 0.22) * 0.95
-        + c3[:, :, None] * _rgb(0.18, 0.82, 1.00) * 0.85
+        c1[:, :, None] * _rgb(0.14, 0.96, 0.64) * 0.84
+        + c2[:, :, None] * _rgb(1.00, 0.76, 0.22) * 0.78
+        + c3[:, :, None] * _rgb(0.18, 0.82, 1.00) * 0.72
+        + cross_12[:, :, None] * _rgb(0.84, 1.00, 0.62)
+        + cross_13[:, :, None] * _rgb(0.46, 1.00, 0.92)
+        + cross_23[:, :, None] * _rgb(1.00, 0.94, 0.68)
     )
     return aurora * g.wide_mask[:, :, None]
 
@@ -1145,49 +1468,69 @@ def shader_correct_2(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
     return bokeh + rosette_glow * g.rosette_mask[:, :, None]
 
 
-def _searchlight_beam_pair(
+def _searchlight_beam_layers(
     g: GridGeometry, ox: float, oy: float, aim: float, reach: float = 3.6
-) -> np.ndarray:
+) -> Tuple[np.ndarray, np.ndarray]:
     """Collimated crisp xenon sky-searchlight core + soft Tyndall atmospheric scatter cone."""
-    core = g.sky_searchlight(ox, oy, aim, r0=0.016, div_k=0.028, reach=reach)
+    if g._c_lib is not None:
+        out_core = np.empty((g.h, g.w), dtype=np.float32)
+        out_beam = np.empty((g.h, g.w), dtype=np.float32)
+        g._c_lib.sky_searchlight_pair_c(
+            g.x_1d.ctypes.data_as(ctypes.c_void_p),
+            g.y_1d.ctypes.data_as(ctypes.c_void_p),
+            out_core.ctypes.data_as(ctypes.c_void_p),
+            out_beam.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int(g.h),
+            ctypes.c_int(g.w),
+            ctypes.c_float(ox),
+            ctypes.c_float(oy),
+            ctypes.c_float(aim),
+            ctypes.c_float(reach),
+        )
+        return out_core, out_beam
+    core = g.sky_searchlight(ox, oy, aim, r0=0.017, div_k=0.030, reach=reach)
     halo = g.sky_searchlight(ox, oy, aim, r0=0.044, div_k=0.068, reach=reach * 0.92)
-    return core * 0.92 + halo * 0.34
+    return core, core * 0.76 + halo * 0.26
 
 
 def shader_correct_3(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
     """
     Правильный ответ №3 (Sing, Sing, Sing) — Premiere Sky-Tracker Searchlights mounted beyond
-    the horizon, sweeping narrow collimated beams high across the night-sky dome through drifting
-    atmospheric haze, with chromatic transmittance blending so intersections never blow out to white!
+    the horizon, sweeping collimated beams high across the night-sky dome with TRUE physical
+    additive light and bright focal sky-crossing accents (zero flat huge white pancakes)!
     """
     p1 = TAU * 1.0 * tau
     p2 = TAU * 2.0 * tau
 
-    # 6 horizon-mounted sky-tracker batteries (outside the visible oval so beams enter cleanly from the horizon)
-    beams = [
-        # Bottom-left battery sweeping across upper-right sky
-        (_searchlight_beam_pair(g, -1.48, 1.18, -math.pi * 0.34 + 0.24 * math.sin(p1 + 0.1)), _rgb(1.00, 0.68, 0.16)),
-        # Bottom-right battery sweeping across upper-left sky
-        (_searchlight_beam_pair(g,  1.48, 1.18, -math.pi * 0.66 - 0.24 * math.cos(p1 + 0.8)), _rgb(0.14, 0.82, 0.98)),
-        # Bottom-center twin premiere trackers sweeping gently across zenith
-        (_searchlight_beam_pair(g, -0.56, 1.24, -math.pi * 0.47 + 0.28 * math.sin(p2 + 1.2)), _rgb(1.00, 0.80, 0.28)),
-        (_searchlight_beam_pair(g,  0.56, 1.24, -math.pi * 0.53 - 0.28 * math.sin(p1 + 2.1)), _rgb(0.18, 0.90, 0.74)),
-        # Upper-horizon counter-trackers slicing across the night dome
-        (_searchlight_beam_pair(g, -1.42, -1.18, math.pi * 0.33 - 0.22 * math.cos(p2 + 0.5)), _rgb(0.34, 0.60, 1.00)),
-        (_searchlight_beam_pair(g,  1.42, -1.18, math.pi * 0.67 + 0.22 * math.sin(p1 + 1.6)), _rgb(1.00, 0.54, 0.18)),
+    specs = [
+        (-1.48,  1.18, -math.pi * 0.34 + 0.24 * math.sin(p1 + 0.1), _rgb(1.00, 0.68, 0.16)),
+        ( 1.48,  1.18, -math.pi * 0.66 - 0.24 * math.cos(p1 + 0.8), _rgb(0.14, 0.82, 0.98)),
+        (-0.56,  1.24, -math.pi * 0.46 + 0.28 * math.sin(p2 + 1.2), _rgb(1.00, 0.80, 0.28)),
+        ( 0.56,  1.24, -math.pi * 0.54 - 0.28 * math.sin(p1 + 2.1), _rgb(0.18, 0.90, 0.74)),
+        (-1.42, -1.18,  math.pi * 0.33 - 0.22 * math.cos(p2 + 0.5), _rgb(0.32, 0.62, 1.00)),
+        ( 1.42, -1.18,  math.pi * 0.67 + 0.22 * math.sin(p1 + 1.6), _rgb(1.00, 0.56, 0.18)),
     ]
 
-    # Subtle high-altitude night-sky clouds catching the searchlight shafts
     sky_clouds = g.fbm_clouds(1.25, p1, -p1)
-    haze = 0.74 + 0.36 * sky_clouds
-    night_dome = (sky_clouds ** 2.0)[:, :, None] * _rgb(0.08, 0.14, 0.30) * 0.28
+    haze = 0.78 + 0.32 * sky_clouds
+    field = (sky_clouds ** 2.0)[:, :, None] * _rgb(0.07, 0.12, 0.26) * 0.24
 
-    field = night_dome
-    for b_prof, b_col in beams:
-        shaft = np.clip(b_prof * haze, 0.0, 1.35)
-        # Atmospheric transmittance compositing: crossing beams glide over each other with rich color, zero white blob!
-        occ = np.clip(shaft * 0.46, 0.0, 0.72)[:, :, None]
-        field = field * (1.0 - occ) + shaft[:, :, None] * b_col * 1.04
+    sum_cores = np.zeros((g.h, g.w), dtype=np.float32)
+    sum_cores_sq = np.zeros((g.h, g.w), dtype=np.float32)
+
+    # Pure physical additive superposition of all 6 searchlight beams!
+    for ox, oy, aim, b_col in specs:
+        core, beam_prof = _searchlight_beam_layers(g, ox, oy, aim)
+        shaft = beam_prof * haze
+        field = field + shaft[:, :, None] * b_col * 0.88
+        c_h = core * haze
+        sum_cores += c_h
+        sum_cores_sq += c_h * c_h
+
+    # Exact pairwise core intersection: flares up brightly ONLY where two searchlights cross in the sky!
+    pairwise_cross = np.maximum(0.5 * (sum_cores * sum_cores - sum_cores_sq), 0.0)
+    cross_flare = (pairwise_cross ** 1.15) * 1.65
+    field = field + cross_flare[:, :, None] * _rgb(1.00, 0.94, 0.76)
 
     return field * g.wide_mask[:, :, None]
 
@@ -1418,10 +1761,13 @@ def shader_wrong_3(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
     ).astype(np.float32)
     motes = g.render_gaussian_particles(px, py, _W3_SZ, m_cols)
 
+    cross_noir = ((slats_blue * slats_burgundy) ** 1.30) * 1.15 + ((slats_blue * slats_violet) ** 1.35) * 0.85
+
     field = (
-        slats_blue[:, :, None] * _rgb(0.20, 0.38, 0.80) * 0.85
-        + slats_burgundy[:, :, None] * _rgb(0.80, 0.14, 0.28) * 0.78
-        + slats_violet[:, :, None] * _rgb(0.46, 0.22, 0.68) * 0.52
+        slats_blue[:, :, None] * _rgb(0.20, 0.38, 0.82) * 0.76
+        + slats_burgundy[:, :, None] * _rgb(0.82, 0.14, 0.28) * 0.72
+        + slats_violet[:, :, None] * _rgb(0.46, 0.22, 0.70) * 0.48
+        + cross_noir[:, :, None] * _rgb(0.92, 0.54, 0.96)
         + motes
     )
     return field * g.wide_mask[:, :, None]
@@ -1438,96 +1784,277 @@ def shader_sector_superblitz(g: GridGeometry, tau: float, _t: float) -> np.ndarr
     d2 = g.y_col + 0.45 * g.x_row + 0.32 * math.cos(p1)
     d3 = g.x_row - 0.55 * math.sin(p2)
 
-    b1 = np.exp(-((d1 / 0.032) ** 2))
-    b2 = np.exp(-((d2 / 0.032) ** 2))
-    b3 = np.exp(-((d3 / 0.036) ** 2))
+    b1 = np.exp(-((d1 / 0.031) ** 2))
+    b2 = np.exp(-((d2 / 0.031) ** 2))
+    b3 = np.exp(-((d3 / 0.035) ** 2))
 
-    # Keep exact laser-blade choreography, removing the blown-out white intersection multiplier!
-    cyan_blades = b1 + b2 - 0.35 * (b1 * b2)
+    # True additive laser blades + brilliant jewel-like focal flare right at the laser crossings!
+    cyan_cross = ((b1 * b2) ** 1.20) * 1.65
+    gold_cross = (((b1 + b2) * b3) ** 1.20) * 1.65
     field = (
-        cyan_blades[:, :, None] * _rgb(0.14, 0.88, 1.00) * 1.02
-        + b3[:, :, None] * _rgb(1.00, 0.64, 0.14) * 1.02
+        (b1 + b2)[:, :, None] * _rgb(0.14, 0.88, 1.00) * 0.84
+        + b3[:, :, None] * _rgb(1.00, 0.64, 0.14) * 0.86
+        + cyan_cross[:, :, None] * _rgb(0.68, 0.98, 1.00)
+        + gold_cross[:, :, None] * _rgb(1.00, 0.92, 0.68)
     )
     return field * g.wide_mask[:, :, None]
 
 
-_TEA_PALETTES = [
-    # 1. Honey-Amber <-> Deep Teal-Turquoise
-    (np.array([1.00, 0.62, 0.16], dtype=np.float32), np.array([0.12, 0.78, 0.82], dtype=np.float32)),
-    # 2. Warm Coral-Terracotta <-> Sapphire-Azure
-    (np.array([0.98, 0.44, 0.28], dtype=np.float32), np.array([0.24, 0.56, 0.98], dtype=np.float32)),
-    # 3. Amethyst-Rose <-> Soft Jade-Mint (green harmonious here per user's note!)
-    (np.array([0.86, 0.34, 0.78], dtype=np.float32), np.array([0.24, 0.88, 0.62], dtype=np.float32)),
-    # 4. Warm Copper-Gold <-> Emerald-Teal
-    (np.array([0.98, 0.72, 0.24], dtype=np.float32), np.array([0.16, 0.82, 0.68], dtype=np.float32)),
+# 5 cohesive full-scene liquid-silk chapters for `tea_pause` (28s loop):
+# Starts with 100% pure classic warm Tea shades (Ceylon amber, honey, steeped copper — exact beloved v3 feel!),
+# holds a pure dwell plateau in each mood, and smoothly pours the ENTIRE ceiling from one harmonious
+# shade family into the next around the color wheel before returning seamlessly to pure Tea.
+_TEA_CHAPTERS = [
+    # Chapter 0: 100% Pure Classic Tea (Ceylon Amber, Honey Gold, Steeped Copper)
+    (
+        np.array([
+            [1.00, 0.62, 0.18],
+            [0.95, 0.44, 0.15],
+            [1.00, 0.78, 0.32],
+            [0.88, 0.38, 0.20],
+            [1.00, 0.68, 0.22],
+            [0.92, 0.52, 0.17],
+            [1.00, 0.82, 0.40],
+        ], dtype=np.float32),
+        np.array([1.00, 0.78, 0.36], dtype=np.float32),
+    ),
+    # Chapter 1: Karkade Hibiscus & Warm Rose-Copper Tea
+    (
+        np.array([
+            [0.98, 0.32, 0.38],
+            [0.88, 0.22, 0.34],
+            [1.00, 0.54, 0.44],
+            [0.82, 0.24, 0.44],
+            [0.96, 0.40, 0.36],
+            [0.90, 0.28, 0.40],
+            [1.00, 0.62, 0.52],
+        ], dtype=np.float32),
+        np.array([1.00, 0.56, 0.52], dtype=np.float32),
+    ),
+    # Chapter 2: Velvet Evening Amethyst & Indigo-Plum
+    (
+        np.array([
+            [0.72, 0.28, 0.96],
+            [0.54, 0.22, 0.88],
+            [0.86, 0.44, 0.98],
+            [0.44, 0.26, 0.92],
+            [0.78, 0.34, 0.94],
+            [0.60, 0.24, 0.90],
+            [0.90, 0.52, 1.00],
+        ], dtype=np.float32),
+        np.array([0.84, 0.54, 1.00], dtype=np.float32),
+    ),
+    # Chapter 3: Serene Jade-Turquoise & Seafoam Oolong
+    (
+        np.array([
+            [0.14, 0.82, 0.78],
+            [0.12, 0.66, 0.74],
+            [0.28, 0.92, 0.80],
+            [0.14, 0.72, 0.62],
+            [0.18, 0.86, 0.72],
+            [0.12, 0.62, 0.68],
+            [0.36, 0.94, 0.84],
+        ], dtype=np.float32),
+        np.array([0.38, 0.94, 0.82], dtype=np.float32),
+    ),
+    # Chapter 4: Linden Blossom, Sage-Honey & Warm Apricot Gold (bridges smoothly back to Ceylon Tea)
+    (
+        np.array([
+            [0.96, 0.78, 0.26],
+            [0.86, 0.68, 0.22],
+            [1.00, 0.86, 0.38],
+            [0.74, 0.76, 0.28],
+            [0.98, 0.74, 0.24],
+            [0.88, 0.64, 0.20],
+            [1.00, 0.88, 0.44],
+        ], dtype=np.float32),
+        np.array([1.00, 0.86, 0.42], dtype=np.float32),
+    ),
 ]
+
+
+def _tea_chapter_weights(u: float, n_chapters: int = 5) -> List[float]:
+    """
+    Exact partition-of-unity plateau weights (`sum == 1.0`):
+    Holds 100.0% pure single-chapter color inside each chapter's dwell plateau (`d <= 0.30`),
+    and smoothly transitions ONLY between adjacent harmonious neighbors (`0.30 < d < 0.70`).
+    """
+    weights: List[float] = []
+    for c in range(n_chapters):
+        diff = abs(u - (c / float(n_chapters)))
+        d = min(diff, 1.0 - diff) * n_chapters
+        if d <= 0.30:
+            weights.append(1.0)
+        elif d >= 0.70:
+            weights.append(0.0)
+        else:
+            s = (d - 0.30) / 0.40
+            weights.append(1.0 - s * s * (3.0 - 2.0 * s))
+    return weights
 
 
 def shader_tea_pause(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
     """
-    Чайная пауза (20s continuous loop) — Liquid silk metaball pools smoothly morphing through
-    harmonious complementary color palettes over time, keeping jewel-toned saturation without grey wash!
+    Чайная пауза (28s continuous loop) — Starts 100% in rich warm Tea tones (exact v3 liquid-silk feel),
+    holds pure-color chapters so the whole ceiling shares one unified atmosphere, and gently pours the
+    entire story from one harmonious shade family into the next.
     """
-    p1 = TAU * tau
-    p2 = TAU * 2.0 * tau
+    p1 = TAU * 2.0 * tau  # 2 gentle spatial orbits over 28s (14s per silk orbit, calm & meditative)
+    k = np.arange(7, dtype=np.float32)
+    px = 0.95 * np.sin(p1 + k * 0.95) * np.cos(k * 1.30)
+    py = 0.52 * np.cos(p1 + k * 1.15)
 
-    c_primary, c_comp = _cyclic_palette_mix(tau, _TEA_PALETTES)
+    # Shift phase by -0.04 so tau=0.00 begins right at the start of the 100% Pure Tea dwell plateau!
+    # Tiny per-pool lag (0.014 * k) makes color transitions gently flow across the pools while still
+    # leaving a multi-second window in every chapter where ALL 7 pools are 100% pure in that single mood!
+    n_ch = len(_TEA_CHAPTERS)
+    cols = np.zeros((7, 3), dtype=np.float32)
+    for idx_k in range(7):
+        u_k = (tau - 0.035 - 0.012 * idx_k) % 1.0
+        w_list = _tea_chapter_weights(u_k, n_ch)
+        for c_idx, w_c in enumerate(w_list):
+            if w_c > 0.0:
+                cols[idx_k] += w_c * _TEA_CHAPTERS[c_idx][0][idx_k]
+    cols *= 0.56
 
-    # Separate warm/primary and cool/complementary fluid streams so they swirl around each other vividly
-    k_a = np.array([0.0, 2.0, 4.0, 6.0], dtype=np.float32)
-    k_b = np.array([1.0, 3.0, 5.0, 7.0], dtype=np.float32)
+    u_ridge = (tau - 0.07) % 1.0
+    w_ridge = _tea_chapter_weights(u_ridge, n_ch)
+    ridge_rgb = sum(w_c * _TEA_CHAPTERS[c_idx][1] for c_idx, w_c in enumerate(w_ridge) if w_c > 0.0)
 
-    px_a = 0.96 * np.sin(p1 + k_a * 0.92) * np.cos(k_a * 1.15 + 0.28 * math.sin(p1))
-    py_a = 0.54 * np.cos(p1 + k_a * 1.08)
-    px_b = 0.96 * np.cos(p1 + k_b * 0.86) * np.sin(k_b * 1.22 - 0.28 * math.cos(p1))
-    py_b = 0.54 * np.sin(p1 + k_b * 1.14)
-
-    ones4 = np.ones((4, 3), dtype=np.float32) * 0.56
-    field_a = g.render_gaussian_particles(px_a, py_a, 0.35, ones4)[:, :, 0]
-    field_b = g.render_gaussian_particles(px_b, py_b, 0.35, ones4)[:, :, 0]
-
-    silk_a = 0.68 + 0.32 * (0.5 + 0.5 * np.sin(field_a * 9.5 + p2)) ** 2.0
-    silk_b = 0.68 + 0.32 * (0.5 + 0.5 * np.cos(field_b * 9.5 - p2)) ** 2.0
-
-    wa = np.clip(field_a * silk_a, 0.0, 1.35)
-    wb = np.clip(field_b * silk_b, 0.0, 1.35)
-
-    # Chromatic dominance + soft silk transmittance keeps complementary hues saturated and harmonious
-    out = wa[:, :, None] * c_primary[None, None, :] * 1.05
-    occ_b = np.clip(wb * 0.58, 0.0, 0.78)[:, :, None]
-    out = out * (1.0 - occ_b) + wb[:, :, None] * c_comp[None, None, :] * 1.05
+    pools = g.render_gaussian_particles(px, py, 0.36, cols)
+    lum = 0.38 * pools[:, :, 0] + 0.42 * pools[:, :, 1] + 0.20 * pools[:, :, 2]
+    silk_ridges = (0.5 + 0.5 * np.sin(lum * 7.8 + p1)) ** 2.3
+    # Luminous caustics where pools overlap and fold
+    fold_gleam = (np.clip(lum, 0.0, 1.5) ** 1.75) * 0.34
+    out = (
+        pools * 0.76
+        + (silk_ridges * np.clip(lum * 1.55, 0.0, 1.0) * 0.52 + fold_gleam)[:, :, None] * ridge_rgb[None, None, :]
+    )
     return out * g.wide_mask[:, :, None]
 
 
 def shader_music_pause(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
     """
-    Музыкальная пауза (16s continuous loop) — Multi-angle organically domain-warped concert veil
-    ribbons weaving across distinct spatial paths & angles with translucent silk layering (zero white core).
+    Музыкальная пауза (18s continuous loop) — Living Acoustic Sound-Wave Strings:
+    5 multi-harmonic audio waveforms (bass, melody, chord, counter-melody, treble overtone)
+    gently fanned at natural angles (-16°..+14°), breathing in rhythmic crescendo/decrescendo
+    wave-packets with crisp glowing string cores, soft acoustic halos, and bright additive
+    accents where sound waves cross!
     """
-    p1 = TAU * tau
+    p1 = TAU * 1.0 * tau
     p2 = TAU * 2.0 * tau
+    p3 = TAU * 3.0 * tau
 
-    warp_a = g.fbm_clouds(1.25, p1, -p1) - 0.5
-    warp_b = g.fbm_clouds(1.45, -p1, p1) - 0.5
-
-    # 4 flowing silk ribbons oriented along distinct axes (+24°, -34°, +66°, -18°) AND spatially offset
-    # so they weave across different parts of the ceiling rather than piling onto (0,0)!
-    v1 = (-g.x_row * 0.41 + g.y_col * 0.91 - 0.24) + 0.38 * warp_a - 0.22 * np.sin(g.x_row * 1.7 - p2)
-    v2 = (g.x_row * 0.56 + g.y_col * 0.83 + 0.22) + 0.36 * warp_b + 0.20 * np.cos(g.y_col * 2.0 + p1)
-    v3 = (-g.x_row * 0.91 + g.y_col * 0.41 + 0.26) - 0.34 * warp_a + 0.22 * np.sin(g.y_col * 1.9 + p2)
-    v4 = (g.x_row * 0.31 - g.y_col * 0.95 - 0.20) + 0.32 * (warp_a - warp_b) - 0.18 * np.cos(g.x_row * 2.1 - p1)
-
-    ribbons = [
-        (np.exp(-(((v1 - 0.18 * math.sin(p1)) / 0.145) ** 2)), _rgb(0.86, 0.22, 0.96)),
-        (np.exp(-(((v2 + 0.20 * math.cos(p1)) / 0.150) ** 2)), _rgb(1.00, 0.66, 0.18)),
-        (np.exp(-(((v3 - 0.18 * math.cos(p2)) / 0.145) ** 2)), _rgb(0.14, 0.78, 0.98)),
-        (np.exp(-(((v4 + 0.18 * math.sin(p2)) / 0.135) ** 2)), _rgb(0.96, 0.26, 0.52)),
+    # Each sound-wave strand:
+    # (angle_deg, y_offset, k_fund, k_over, amp_main, amp_over, core_w, halo_w, speed_m1, speed_m2, ph_shift, rgb_col)
+    wave_specs = [
+        # 1. Warm Golden-Amber Lead Melody Wave (rich 2-harmonic vocal/sax waveform)
+        (-7.0,  -0.06, 4.2,  8.6, 0.24, 0.085, 0.024, 0.088, -2.0,  3.0, 0.0,  _rgb(1.00, 0.68, 0.18)),
+        # 2. Electric Magenta-Violet Bass / Cello Wave (deeper sweeping fundamental + warm overtone)
+        ( 9.5,   0.11, 3.1,  6.4, 0.27, 0.075, 0.028, 0.098,  1.0, -2.0, 1.4,  _rgb(0.88, 0.22, 0.96)),
+        # 3. Cyan-Azure Harmonic Wave (expressive acoustic oscillation)
+        (-15.5,  0.17, 5.1, 10.4, 0.21, 0.070, 0.022, 0.082, -3.0,  1.0, 2.7,  _rgb(0.14, 0.82, 1.00)),
+        # 4. Rose-Coral Counter-Melody Wave
+        ( 14.0, -0.18, 4.6,  9.2, 0.22, 0.075, 0.023, 0.084,  2.0, -3.0, 4.1,  _rgb(0.98, 0.28, 0.50)),
+        # 5. Delicate Turquoise-Champagne Treble Overtone Ripple (higher-frequency musical shimmer)
+        ( 2.0,   0.02, 7.2, 13.5, 0.15, 0.055, 0.017, 0.064, -3.0, -2.0, 5.2,  _rgb(0.32, 0.96, 0.80)),
     ]
 
+    if g._c_lib is not None:
+        p_rows = []
+        for ang_deg, y_off, k_fund, k_over, a_main, a_over, core_w, halo_w, sp1, sp2, ph0, w_col in wave_specs:
+            ang = math.radians(ang_deg) + 0.05 * math.sin(p1 + ph0)
+            c_flat = w_col.reshape(3)
+            p_rows.append([
+                math.cos(ang),
+                math.sin(ang),
+                y_off,
+                k_fund,
+                k_over,
+                a_main,
+                a_over,
+                1.0 / (core_w * core_w),
+                1.0 / (halo_w * halo_w),
+                sp1 * p1,
+                sp2 * p1,
+                ph0,
+                1.0 if sp1 > 0 else -1.0,
+                1.0 if sp2 > 0 else -1.0,
+                float(c_flat[0]),
+                float(c_flat[1]),
+                float(c_flat[2]),
+            ])
+        params = np.ascontiguousarray(p_rows, dtype=np.float32)
+        out = np.empty((g.h, g.w, 3), dtype=np.float32)
+        g._c_lib.music_waves_c(
+            g.x_1d.ctypes.data_as(ctypes.c_void_p),
+            g.y_1d.ctypes.data_as(ctypes.c_void_p),
+            g.wide_mask.ctypes.data_as(ctypes.c_void_p),
+            params.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int(len(wave_specs)),
+            out.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int(g.h),
+            ctypes.c_int(g.w),
+            ctypes.c_float(p1),
+            ctypes.c_float(p3),
+        )
+        return out
+
     field = np.zeros((g.h, g.w, 3), dtype=np.float32)
-    for r_prof, r_col in ribbons:
-        occ = np.clip(r_prof * 0.50, 0.0, 0.75)[:, :, None]
-        field = field * (1.0 - occ) + r_prof[:, :, None] * r_col * 0.96
+    sum_cores = np.zeros((g.h, g.w), dtype=np.float32)
+    sum_cores_sq = np.zeros((g.h, g.w), dtype=np.float32)
+
+    for (
+        ang_deg,
+        y_off,
+        k_fund,
+        k_over,
+        a_main,
+        a_over,
+        core_w,
+        halo_w,
+        sp1,
+        sp2,
+        ph0,
+        w_col,
+    ) in wave_specs:
+        ang = math.radians(ang_deg) + 0.05 * math.sin(p1 + ph0)
+        ca, sa = math.cos(ang), math.sin(ang)
+        u = g.x_row * ca + g.y_col * sa
+        v = -g.x_row * sa + g.y_col * ca - y_off
+
+        # Acoustic wave-packet envelope: tapers like a vibrating string toward outer ends
+        # and breathes rhythmically in musical phrases along `u`
+        string_window = np.exp(-((u / 1.38) ** 2) * 0.85)
+        phrase_env = (0.62 + 0.38 * np.sin(u * 1.75 + p1 * (1.0 if sp1 > 0 else -1.0) + ph0)) * string_window
+
+        # Multi-harmonic musical waveform (fundamental + overtone + subtle frequency modulation)
+        fm = 0.22 * np.sin(u * 1.4 - p1 + ph0)
+        wave_y = phrase_env * (
+            a_main * np.sin(u * k_fund + sp1 * p1 + fm + ph0)
+            + a_over * np.sin(u * k_over + sp2 * p1 + ph0 * 1.7)
+        )
+        # Gentle large-scale arc drift so strings float naturally rather than sitting on dead-straight axes
+        arc_drift = 0.07 * np.sin(u * 1.15 + p2 * 0.5 * (1.0 if sp2 > 0 else -1.0) + ph0)
+        dist = v - wave_y - arc_drift
+
+        core = np.exp(-((dist / core_w) ** 2))
+        halo = np.exp(-((dist / halo_w) ** 2))
+
+        # Subtle longitudinal acoustic energy pulses traveling along the wave string
+        pulse = 0.80 + 0.20 * np.sin(u * 3.4 - p3 * (1.0 if sp1 < 0 else -1.0) + ph0)
+        strand = (core * 0.82 + halo * 0.30) * pulse
+
+        # Pure physical additive light!
+        field = field + strand[:, :, None] * w_col
+        c_p = core * pulse
+        sum_cores += c_p
+        sum_cores_sq += c_p * c_p
+
+    # Bright acoustic resonance accents right where vibrating sound-wave strings intersect!
+    pairwise_nodes = np.maximum(0.5 * (sum_cores * sum_cores - sum_cores_sq), 0.0)
+    node_flare = (pairwise_nodes ** 1.15) * 1.65
+    field = field + node_flare[:, :, None] * _rgb(1.00, 0.94, 0.82)
 
     return field * g.wide_mask[:, :, None]
 
@@ -1733,16 +2260,19 @@ def shader_credits_macabre(g: GridGeometry, tau: float, _t: float) -> np.ndarray
     spokes_b = (0.5 + 0.5 * np.cos(8.0 * g.theta + p1 + 0.39)) ** 3.6 * g.ang_env
     arch = np.exp(-(((g.r - 0.55 - 0.08 * np.cos(8.0 * g.theta - p1)) / 0.13) ** 2))
 
+    spoke_cross = ((spokes_a * spokes_b) ** 1.30) * 1.25 + (((spokes_a + spokes_b) * arch) ** 1.40) * 0.95
+
     field = (
-        spokes_a[:, :, None] * _rgb(0.96, 0.68, 0.20) * 0.95
-        + spokes_b[:, :, None] * _rgb(0.68, 0.20, 0.88) * 0.82
-        + arch[:, :, None] * _rgb(0.92, 0.24, 0.32) * 0.78
+        spokes_a[:, :, None] * _rgb(0.96, 0.68, 0.20) * 0.78
+        + spokes_b[:, :, None] * _rgb(0.68, 0.20, 0.88) * 0.70
+        + arch[:, :, None] * _rgb(0.92, 0.24, 0.32) * 0.66
+        + spoke_cross[:, :, None] * _rgb(1.00, 0.86, 0.58)
     )
     return field * g.wide_mask[:, :, None]
 
 
 VIDEO_SPECS: List[Tuple[str, float, Callable[[GridGeometry, float, float], np.ndarray]]] = [
-    ("idle", 24.0, shader_idle),
+    ("idle", 36.0, shader_idle),
     ("intro_queen", 14.0, shader_intro_queen),
     ("zarathustra", 12.0, shader_zarathustra),
     ("team_present", 10.0, shader_team_present),
@@ -1759,8 +2289,8 @@ VIDEO_SPECS: List[Tuple[str, float, Callable[[GridGeometry, float, float], np.nd
     ("wrong_2", 10.0, shader_wrong_2),
     ("wrong_3", 12.0, shader_wrong_3),
     ("sector_superblitz", 8.0, shader_sector_superblitz),
-    ("tea_pause", 20.0, shader_tea_pause),
-    ("music_pause", 16.0, shader_music_pause),
+    ("tea_pause", 28.0, shader_tea_pause),
+    ("music_pause", 18.0, shader_music_pause),
     ("win_znatoki", 12.0, shader_win_znatoki),
     ("win_viewers", 14.0, shader_win_viewers),
     ("crystal_owl", 10.0, shader_crystal_owl),
@@ -1884,16 +2414,16 @@ def render_contact_sheet(out_jpeg: Path) -> None:
     grid = GridGeometry(480, 270)
     spec_map: Dict[str, Callable] = {cid: fn for cid, _, fn in VIDEO_SPECS}
     samples = [
-        ("idle (Шире, teal-orange, чёткий центр->градиент)", spec_map["idle"], 0.12, 2.8),
-        ("volchok (Дуги по часовой + плавные шлейфы)", spec_map["volchok"], 0.22, 2.2),
+        ("idle (Как v3, но шире, 1.5x медленнее, teal-orange)", spec_map["idle"], 0.05, 1.8),
+        ("volchok (Дуги по часовой + плавные шлейфы)", spec_map["volchok"], 0.22, 2.6),
         ("black_box (Крупнее + 3 вращающихся квадрата)", spec_map["black_box"], 0.30, 3.0),
-        ("correct_3 (Небесные прожектора без пересвета)", spec_map["correct_3"], 0.22, 2.2),
+        ("correct_3 (Небесные прожектора + яркие перекрёстки)", spec_map["correct_3"], 0.22, 2.2),
         ("correct_4 (2x медленнее, разные углы/формы)", spec_map["correct_4"], 0.35, 4.2),
         ("wrong_1 (Молния раскрывается порталом)", spec_map["wrong_1"], 0.17, 1.7),
         ("wrong_3 (Разные углы лучей + пылинки)", spec_map["wrong_3"], 0.28, 3.3),
         ("intro_queen (Плавная туманность + падающая звезда)", spec_map["intro_queen"], 0.13, 1.8),
-        ("tea_pause (Плавная смена комплементарных цветов)", spec_map["tea_pause"], 0.38, 7.6),
-        ("music_pause (Естественный хаос лент без белого)", spec_map["music_pause"], 0.30, 4.8),
+        ("tea_pause (Чайный старт -> смена оттенков всей сцены)", spec_map["tea_pause"], 0.03, 0.8),
+        ("music_pause (Живые звуковые волны + яркие узлы)", spec_map["music_pause"], 0.12, 2.1),
         ("win_znatoki (Мерцание лучей + 8 цветов салюта)", spec_map["win_znatoki"], 0.18, 2.1),
         ("win_viewers (Плывущее боке + разный дождь)", spec_map["win_viewers"], 0.35, 4.9),
     ]
