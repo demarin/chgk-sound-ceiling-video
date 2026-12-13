@@ -5,9 +5,11 @@ cd /d "%~dp0"
 
 where node >nul 2>nul
 if errorlevel 1 (
-    echo [ОШИБКА] Node.js не найден в системе!
-    echo Пожалуйста, установите Node.js версии 18 или выше с официального сайта:
-    echo https://nodejs.org/
+    echo [ERROR] Node.js not found in PATH!
+    echo Please install Node.js LTS ^(v18+^):
+    echo   winget install --id OpenJS.NodeJS.LTS -e --source winget
+    echo Or download from: https://nodejs.org/
+    echo Then close and reopen the terminal and run .\start-windows.bat again.
     echo.
     pause
     exit /b 1
@@ -15,19 +17,20 @@ if errorlevel 1 (
 
 if not defined PORT set PORT=3000
 
-echo Запуск пульта «Что? Где? Когда?» на порту %PORT%...
-echo OBS Browser Source (локально): http://localhost:%PORT%/obs-audio.html
-echo (Сетевой LAN-адрес для второго ПК с OBS будет выведен сервером ниже)
-echo Памятка OBS Browser Source:
+echo Starting ChGK Operator Console on port %PORT%...
+echo Operator URL:           http://localhost:%PORT%
+echo OBS Audio URL ^(local^):  http://localhost:%PORT%/obs-audio.html
+echo ^(LAN URL for second OBS PC will be printed by server below^)
+echo OBS Browser Source settings:
 echo   - Control audio via OBS = ON
 echo   - Shutdown source when not visible = OFF
 echo.
-start "" cmd /c "timeout /t 2 /nobreak >nul && start http://localhost:%PORT%"
+start "" /b cmd /c "timeout /t 2 /nobreak >nul && start http://localhost:%PORT%"
 node server.mjs
 
 if errorlevel 1 (
     echo.
-    echo Сервер завершился с ошибкой.
+    echo Server exited with an error.
     pause
     exit /b 1
 )

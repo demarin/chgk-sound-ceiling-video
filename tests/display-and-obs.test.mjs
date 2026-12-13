@@ -1945,4 +1945,26 @@ describe("Stage 09 — Structured Diagnostic Logging (/api/logs & logs/chgk.log)
       await syncApp.close();
     }
   });
+
+  it("keeps start-windows.bat pure 7-bit ASCII with strict CRLF line endings for Windows cmd.exe safety", async () => {
+    const raw = await fsp.readFile(path.join(ROOT_DIR, "start-windows.bat"));
+    assert.ok(raw.length > 0, "start-windows.bat must not be empty");
+    let crlfCount = 0;
+    let bareLfCount = 0;
+    for (let i = 0; i < raw.length; i += 1) {
+      assert.ok(
+        raw[i] < 128,
+        `start-windows.bat must contain only 7-bit ASCII to prevent cmd.exe UTF-8 seek corruption (byte 0x${raw[i].toString(16)} at offset ${i})`,
+      );
+      if (raw[i] === 0x0a) {
+        if (i > 0 && raw[i - 1] === 0x0d) {
+          crlfCount += 1;
+        } else {
+          bareLfCount += 1;
+        }
+      }
+    }
+    assert.ok(crlfCount >= 10, `Expected CRLF line endings in start-windows.bat, got ${crlfCount}`);
+    assert.equal(bareLfCount, 0, "start-windows.bat must not contain bare LF line endings");
+  });
 });

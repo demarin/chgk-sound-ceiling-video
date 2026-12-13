@@ -58,17 +58,17 @@ git clone https://github.com/demarin/chgk-sound-ceiling-video.git
 cd chgk-sound-ceiling-video
 ```
 
-5. Запустите пульт командой ниже (либо в дальнейшем просто двойным кликом по файлу `start-windows.bat` в папке проекта):
+5. Запустите пульт командой ниже (подходит и для PowerShell, и для `cmd`; в дальнейшем можно просто запускать `start-windows.bat` двойным кликом в Проводнике):
 
 ```bat
-start-windows.bat
+.\start-windows.bat
 ```
 
-Для смены порта задайте переменную окружения `PORT` перед запуском:
+Для смены порта задайте переменную окружения `PORT` перед запуском (в `cmd`: `set PORT=8080`, в PowerShell: `$env:PORT=8080`):
 
 ```bat
 set PORT=8080
-start-windows.bat
+.\start-windows.bat
 ```
 
 Чтобы позже получить свежие обновления, выполните внутри папки `chgk-sound-ceiling-video`:
