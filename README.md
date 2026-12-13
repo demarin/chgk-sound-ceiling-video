@@ -36,17 +36,76 @@
 
 ---
 
-## 3. Быстрый запуск
+## 3. Установка с нуля и быстрый запуск
 
-Требуется **Node.js версии 18 или выше**. Установка `npm install` не требуется.
+Требуется **Node.js версии 18 или выше** (и **Git**, чтобы скачать проект одной командой). Установка `npm install` не требуется — все звуки и 24 готовых FullHD-видео уже находятся в репозитории.
 
-### Linux
+### Windows (с нуля через `winget`)
 
-Скрипт `start-linux.sh` проверяет наличие Node.js >= 18, выводит локальный и OBS-адреса и запускает сервер (а при наличии графической сессии `DISPLAY` / `WAYLAND_DISPLAY` — автоматически открывает пульт в браузере):
+1. Нажмите `Win + R`, введите `cmd` (или откройте **PowerShell**) и нажмите `Enter`.
+2. Установите **Git** и **Node.js LTS** стандартным менеджером пакетов Windows (`winget`):
+
+```bat
+winget install --id Git.Git -e --source winget
+winget install --id OpenJS.NodeJS.LTS -e --source winget
+```
+
+3. **Закройте окно терминала и откройте его заново** (чтобы система подхватила новые команды `git` и `node`).
+4. Скачайте репозиторий и перейдите в папку проекта:
+
+```bat
+git clone https://github.com/demarin/chgk-sound-ceiling-video.git
+cd chgk-sound-ceiling-video
+```
+
+5. Запустите пульт командой ниже (либо в дальнейшем просто двойным кликом по файлу `start-windows.bat` в папке проекта):
+
+```bat
+start-windows.bat
+```
+
+Для смены порта задайте переменную окружения `PORT` перед запуском:
+
+```bat
+set PORT=8080
+start-windows.bat
+```
+
+Чтобы позже получить свежие обновления, выполните внутри папки `chgk-sound-ceiling-video`:
+
+```bat
+git pull
+```
+
+### Linux (с нуля)
+
+1. Установите **Git** и **Node.js (>= 18)** для вашего дистрибутива:
+
+- **Ubuntu / Debian / Linux Mint:**
+```bash
+sudo apt update && sudo apt install -y git nodejs
+```
+*(Если команда `node -v` показала версию ниже `18`, установите актуальный LTS из NodeSource: `curl -fsSL https://deb.nodesource.com/setup_lts.x | sudo -E bash - && sudo apt install -y nodejs`)*
+
+- **Fedora:**
+```bash
+sudo dnf install -y git nodejs
+```
+
+- **Arch Linux / Manjaro:**
+```bash
+sudo pacman -S --needed git nodejs
+```
+
+2. Скачайте репозиторий, перейдите в папку проекта и запустите пульт:
 
 ```bash
+git clone https://github.com/demarin/chgk-sound-ceiling-video.git
+cd chgk-sound-ceiling-video
 ./start-linux.sh
 ```
+
+Скрипт `start-linux.sh` проверяет наличие Node.js >= 18, выводит локальный и OBS-адреса и запускает сервер (а при наличии графической сессии `DISPLAY` / `WAYLAND_DISPLAY` — автоматически открывает пульт в браузере).
 
 Доступные параметры и переменные окружения:
 
@@ -59,20 +118,7 @@
 - `--host <HOST>` (или `HOST=0.0.0.0`) — адрес прослушивания (для доступа по LAN оставьте `0.0.0.0`).
 - `--no-browser` (или `CHGK_NO_BROWSER=1`) — не открывать браузер автоматически.
 
-### Windows
-
-Запустите `start-windows.bat` двойным кликом или из терминала:
-
-```bat
-start-windows.bat
-```
-
-Для смены порта задайте переменную окружения `PORT` перед запуском:
-
-```bat
-set PORT=8080
-start-windows.bat
-```
+Для обновления проекта в будущем выполните внутри папки проекта `git pull`.
 
 ---
 
