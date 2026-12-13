@@ -275,6 +275,16 @@ describe("ChGK Stage 02 UI, Engines & Integration Contracts", () => {
 
     assert.match(
       projectorRes.text,
+      /<meta[^>]+name=["']google["'][^>]+content=["']notranslate["']/,
+      "projector.html must suppress Chrome Google Translate prompt",
+    );
+    assert.match(
+      projectorRes.text,
+      /<html[^>]+translate=["']no["']/,
+      "projector.html must set translate=\"no\" on <html>",
+    );
+    assert.match(
+      projectorRes.text,
       /<script[^>]+type=["']module["'][^>]+src=["']\/js\/projector-app\.js["']/,
     );
   });

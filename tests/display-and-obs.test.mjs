@@ -702,7 +702,7 @@ describe("Stage 03 — RFC 6455 WebSocket /ws, OBS Telemetry & Network API", () 
 });
 
 describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () => {
-  it("builds safe non-locking Chromium --app --start-fullscreen flags via buildKioskArgs()", () => {
+  it("builds frameless --kiosk flags on external displays and safe windowed --app flags on primary/mirrored displays via buildKioskArgs()", () => {
     const argsWin = buildKioskArgs({
       url: "http://localhost:3000/projector.html?kiosk=1",
       bounds: { x: 1920, y: 0, width: 1920, height: 1080 },
@@ -711,18 +711,26 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
       platform: "win32",
     });
 
-    assert.equal(argsWin.includes("--kiosk"), false, "--kiosk must NEVER be present");
+    assert.equal(argsWin.includes("--kiosk"), true, "External fullscreen launch must use frameless --kiosk");
+    assert.equal(argsWin.includes("--start-fullscreen"), false, "Must not mix --start-fullscreen with --kiosk");
+    assert.equal(
+      argsWin.some((a) => a.startsWith("--app=")),
+      false,
+      "Frameless --kiosk must pass positional URL instead of --app= to avoid Chrome App titlebar",
+    );
     assert.deepEqual(argsWin, [
       "--user-data-dir=/tmp/chgk-kiosk",
-      "--app=http://localhost:3000/projector.html?kiosk=1",
       "--window-position=1920,0",
       "--window-size=1920,1080",
-      "--start-fullscreen",
+      "--kiosk",
       "--autoplay-policy=no-user-gesture-required",
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-infobars",
       "--disable-session-crashed-bubble",
+      "--disable-restore-session-state",
+      "--disable-features=Translate",
+      "http://localhost:3000/projector.html?kiosk=1",
     ]);
 
     const argsLinuxWindowed = buildKioskArgs({
@@ -736,8 +744,10 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
 
     assert.equal(argsLinuxWindowed.includes("--kiosk"), false);
     assert.equal(argsLinuxWindowed.includes("--start-fullscreen"), false);
+    assert.ok(argsLinuxWindowed.includes("--app=http://localhost:3000/projector.html?kiosk=1"));
     assert.ok(argsLinuxWindowed.includes("--ozone-platform=x11"));
     assert.ok(argsLinuxWindowed.includes("--class=chgk-projector"));
+    assert.ok(argsLinuxWindowed.includes("--disable-features=Translate"));
   });
 
   it("normalizes displays, launches native kiosk with exact flags, kills previous process on relaunch, and closes cleanly", async () => {
@@ -828,14 +838,19 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
           `http://localhost:${port}/projector.html?kiosk=1&fullscreen=1&targetX=1920&targetY=0&targetW=1920&targetH=1080`,
         ),
       );
-      assert.equal(launchedCalls[0].args.includes("--kiosk"), false);
-      assert.ok(launchedCalls[0].args.includes("--start-fullscreen"));
+      assert.equal(launchedCalls[0].args.includes("--kiosk"), true);
+      assert.equal(launchedCalls[0].args.includes("--start-fullscreen"), false);
       assert.ok(launchedCalls[0].args.includes("--window-position=1920,0"));
       assert.ok(launchedCalls[0].args.includes("--window-size=1920,1080"));
       assert.ok(launchedCalls[0].args.includes("--autoplay-policy=no-user-gesture-required"));
-      assert.ok(
-        launchedCalls[0].args.includes(`--app=${launchedCalls[0].url}`),
-      );
+      assert.ok(launchedCalls[0].args.includes("--disable-features=Translate"));
+      assert.equal(launchedCalls[0].args[launchedCalls[0].args.length - 1], launchedCalls[0].url);
+
+      // Verify temporary Chrome profile disables Translate and system titlebar frame
+      const prefsRaw = await fsp.readFile(path.join(launchedCalls[0].profileDir, "Default", "Preferences"), "utf8");
+      const prefsJson = JSON.parse(prefsRaw);
+      assert.equal(prefsJson.translate?.enabled, false);
+      assert.equal(prefsJson.browser?.custom_chrome_frame, true);
 
       // Relaunch on primary display -> must kill previous process 9001 first & use safe windowed fallback
       const launch2 = await httpRequest({
@@ -850,7 +865,9 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
       assert.equal(launch2Json.kioskState.pid, 9002);
       assert.equal(launch2Json.fullscreen, false);
       assert.ok(typeof launch2Json.warning === "string" && launch2Json.warning.length > 0);
+      assert.equal(launchedCalls[1].args.includes("--kiosk"), false);
       assert.equal(launchedCalls[1].args.includes("--start-fullscreen"), false);
+      assert.ok(launchedCalls[1].args.includes(`--app=${launchedCalls[1].url}`));
       assert.deepEqual(killedPids, [9001]);
 
       // Close projector -> must kill 9002 and mark inactive
@@ -960,6 +977,7 @@ describe("Stage 03 — Hybrid Multi-Monitor Discovery & Kiosk Launcher API", () 
       assert.equal(mirrorJson.fullscreen, false);
       assert.ok(mirrorJson.warning && mirrorJson.warning.includes("Mirror"));
       assert.equal(launched.length, 2);
+      assert.equal(launched[1].args.includes("--kiosk"), false);
       assert.equal(launched[1].args.includes("--start-fullscreen"), false);
       assert.equal(launched[1].bounds.width, Math.round(1920 * 0.72));
       assert.equal(launched[1].bounds.height, Math.round(1080 * 0.72));

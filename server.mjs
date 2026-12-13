@@ -550,15 +550,19 @@ export function buildKioskArgs({
   const width = Math.round(parseFiniteNumber(bounds?.width) ?? 1920);
   const height = Math.round(parseFiniteNumber(bounds?.height) ?? 1080);
 
+  const isFullscreen = fullscreen !== false;
   const args = [
     `--user-data-dir=${profileDir}`,
-    `--app=${url}`,
     `--window-position=${x},${y}`,
     `--window-size=${width},${height}`,
   ];
 
-  if (fullscreen !== false) {
-    args.push("--start-fullscreen");
+  if (isFullscreen) {
+    // True frameless fullscreen on external displays (avoids Chromium's --app + --start-fullscreen titlebar bug).
+    // Safe exit is guaranteed via Esc -> POST /api/projector/close, operator "✕ Закрыть" button, and primary/mirror overlap guard.
+    args.push("--kiosk");
+  } else {
+    args.push(`--app=${url}`);
   }
 
   if (platform === "linux" && typeof env?.DISPLAY === "string" && env.DISPLAY.trim().length > 0) {
@@ -571,7 +575,13 @@ export function buildKioskArgs({
     "--no-default-browser-check",
     "--disable-infobars",
     "--disable-session-crashed-bubble",
+    "--disable-restore-session-state",
+    "--disable-features=Translate",
   );
+
+  if (isFullscreen) {
+    args.push(url);
+  }
 
   return args;
 }
@@ -1726,6 +1736,7 @@ export function createChgkServer({
       path.join(defaultProfileDir, "Preferences"),
       JSON.stringify({
         browser: {
+          custom_chrome_frame: true,
           window_placement: {
             left: launchBounds.x,
             top: launchBounds.y,
@@ -1737,6 +1748,9 @@ export function createChgkServer({
             work_area_right: targetBounds.x + targetBounds.width,
             work_area_bottom: targetBounds.y + targetBounds.height,
           },
+        },
+        translate: {
+          enabled: false,
         },
       }),
       "utf8",
