@@ -845,7 +845,11 @@ export class ChgkVideoEngine {
       return;
     }
 
-    const fadeMs = Math.max(50, Number.isFinite(Number(fadeDurationMs)) ? Number(fadeDurationMs) : 700);
+    const rawFadeMs = Math.max(
+      50,
+      Number.isFinite(Number(fadeDurationMs)) ? Number(fadeDurationMs) : 700,
+    );
+    const fadeMs = Math.min(1500, rawFadeMs);
     this.#transitionToken += 1;
     const token = this.#transitionToken;
 

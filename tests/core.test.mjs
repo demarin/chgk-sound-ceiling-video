@@ -20,6 +20,9 @@ import {
   DEFAULT_FADE_DURATION_MS,
   MIN_FADE_DURATION_MS,
   MAX_FADE_DURATION_MS,
+  DEFAULT_ECHO_CUT_MS,
+  MIN_ECHO_CUT_MS,
+  MAX_ECHO_CUT_MS,
   TransitionController,
 } from "../public/js/transition-controller.js";
 
@@ -164,9 +167,9 @@ describe("Catalog (public/js/catalog.js)", () => {
     });
   });
 
-  it("exports 22 frozen cues with unique IDs, unique hotkeys, valid presets, and exact timer beeps", () => {
+  it("exports 23 frozen cues with unique IDs, unique hotkeys, valid presets, and exact timer beeps", () => {
     assert.equal(Object.isFrozen(CUES), true);
-    assert.equal(CUES.length, 22);
+    assert.equal(CUES.length, 23);
 
     const allowedVariants = new Set(["default", "timer", "correct", "wrong", "gold", "special"]);
     const allowedVisualPresets = new Set([
@@ -197,7 +200,12 @@ describe("Catalog (public/js/catalog.js)", () => {
       assert.equal(typeof cue.subtitle, "string");
       assert.ok(cue.durationSec > 0);
       assert.ok(Array.isArray(cue.beeps));
-      if (cue.id === "tea_pause" || cue.id === "music_pause" || cue.id === "credits_macabre") {
+      if (
+        cue.id === "tea_pause" ||
+        cue.id === "music_pause" ||
+        cue.id === "award_fanfare" ||
+        cue.id === "credits_macabre"
+      ) {
         assert.equal(cue.holdVideoOnEnd, true, `${cue.id} must have holdVideoOnEnd=true`);
       } else {
         assert.equal(cue.holdVideoOnEnd, false, `${cue.id} must have holdVideoOnEnd=false`);
@@ -238,7 +246,7 @@ describe("Catalog (public/js/catalog.js)", () => {
   });
 
   it("provides accurate lookup via CUE_BY_ID, getCueById, and getCuesByCategory", () => {
-    assert.equal(CUE_BY_ID.size, 22);
+    assert.equal(CUE_BY_ID.size, 23);
     assert.equal(getCueById("volchok")?.hotkey, "KeyV");
     assert.equal(getCueById("correct_4")?.hotkey, "Digit4");
     assert.equal(getCueById("correct_4")?.category, "answers");
@@ -256,7 +264,14 @@ describe("Catalog (public/js/catalog.js)", () => {
     assert.equal(getCueById("team_present")?.subtitle, "Hooked on Swing / In the Mood");
     assert.equal(getCueById("sector_superblitz")?.subtitle, "Glenn Miller — In the Mood");
     assert.equal(getCueById("music_pause")?.subtitle, "KPM — Set the Night Alight");
+    assert.equal(getCueById("music_pause")?.durationSec, 25);
     assert.equal(getCueById("music_pause")?.holdVideoOnEnd, true);
+    assert.equal(getCueById("award_fanfare")?.category, "finale");
+    assert.equal(getCueById("award_fanfare")?.hotkey, "KeyF");
+    assert.equal(getCueById("award_fanfare")?.hotkeyLabel, "F");
+    assert.equal(getCueById("award_fanfare")?.durationSec, 13);
+    assert.equal(getCueById("award_fanfare")?.holdVideoOnEnd, true);
+    assert.equal(getCueById("award_fanfare")?.visualOnly, false);
     assert.equal(getCueById("credits_macabre")?.subtitle, "Только потолочное видео (цикл)");
     assert.equal(getCueById("credits_macabre")?.holdVideoOnEnd, true);
     assert.equal(getCueById("credits_macabre")?.visualOnly, true);
@@ -265,11 +280,11 @@ describe("Catalog (public/js/catalog.js)", () => {
     assert.equal(grouped.length, 5);
     assert.deepEqual(
       grouped.map((g) => g.cues.length),
-      [3, 5, 7, 3, 4],
+      [3, 5, 7, 3, 5],
     );
     assert.equal(
       grouped.reduce((sum, g) => sum + g.cues.length, 0),
-      22,
+      23,
     );
   });
 });
@@ -424,8 +439,8 @@ describe("TransitionController (public/js/transition-controller.js)", () => {
     // Clamping setFadeDurationMs
     const low = ctrl.setFadeDurationMs(20);
     assert.equal(low.fadeDurationMs, 100);
-    const high = ctrl.setFadeDurationMs(9000);
-    assert.equal(high.fadeDurationMs, 5000);
+    const high = ctrl.setFadeDurationMs(12000);
+    assert.equal(high.fadeDurationMs, 8000);
     const mid = ctrl.setFadeDurationMs("1250");
     assert.equal(mid.fadeDurationMs, 1250);
   });
@@ -541,6 +556,65 @@ describe("TransitionController (public/js/transition-controller.js)", () => {
     assert.equal(ctrl.getSnapshot().activeCueId, "credits_macabre");
     assert.equal(ctrl.isAudioEnded(), true);
   });
+
+  it("clamps echoCutMs, emits ECHO_CUT_CHANGED only on valid input, preserves 6-key snapshot, and holds video on award_fanfare", () => {
+    const ctrl = new TransitionController({ fadeDurationMs: 1800, echoCutMs: -250 });
+    assert.equal(ctrl.getEchoCutMs(), MIN_ECHO_CUT_MS);
+
+    const defaultCtrl = new TransitionController();
+    assert.equal(defaultCtrl.getEchoCutMs(), DEFAULT_ECHO_CUT_MS);
+
+    const highCtrl = new TransitionController({ echoCutMs: 99999 });
+    assert.equal(highCtrl.getEchoCutMs(), MAX_ECHO_CUT_MS);
+
+    const emitted = [];
+    ctrl.subscribe((cmd, snap) => emitted.push({ cmd, snap }));
+
+    const changedCmd = ctrl.setEchoCutMs(1450.4);
+    assert.deepEqual(changedCmd, {
+      type: "ECHO_CUT_CHANGED",
+      echoCutMs: 1450,
+      fadeDurationMs: 1800,
+      ceilingVideoId: "idle",
+      transitionSeq: 0,
+    });
+    assert.equal(ctrl.getEchoCutMs(), 1450);
+    assert.equal(emitted.length, 1);
+
+    const clampedHigh = ctrl.setEchoCutMs(9000);
+    assert.equal(clampedHigh.echoCutMs, 6000);
+    assert.equal(ctrl.getEchoCutMs(), 6000);
+    assert.equal(emitted.length, 2);
+
+    const clampedLow = ctrl.setEchoCutMs(-10);
+    assert.equal(clampedLow.echoCutMs, 0);
+    assert.equal(ctrl.getEchoCutMs(), 0);
+    assert.equal(emitted.length, 3);
+
+    // Invalid inputs must not mutate echoCutMs or emit
+    for (const invalid of [null, undefined, "", true, Number.NaN, "abc"]) {
+      const res = ctrl.setEchoCutMs(invalid);
+      assert.equal(res.echoCutMs, 0);
+      assert.equal(ctrl.getEchoCutMs(), 0);
+      assert.equal(emitted.length, 3);
+    }
+
+    // award_fanfare triggers AUDIO_ENDED_HOLD_VIDEO and keeps exact 6-key snapshot
+    ctrl.triggerCue("award_fanfare");
+    const holdCmd = ctrl.notifyTrackEnded("award_fanfare");
+    assert.equal(holdCmd.type, "AUDIO_ENDED_HOLD_VIDEO");
+    assert.equal(holdCmd.cueId, "award_fanfare");
+    assert.equal(holdCmd.ceilingVideoId, "award_fanfare");
+    assert.equal(ctrl.isAudioEnded(), true);
+    assert.deepEqual(Object.keys(ctrl.getSnapshot()).sort(), [
+      "activeCueId",
+      "ceilingVideoId",
+      "fadeDurationMs",
+      "fadingOutCueIds",
+      "startedAtMs",
+      "transitionSeq",
+    ]);
+  });
 });
 
 describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
@@ -621,7 +695,7 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
       assert.deepEqual(catalog.counts, {
         audioFound: 0,
         videoFound: 0,
-        totalCues: 22,
+        totalCues: 23,
         hasIdleVideo: false,
       });
     } finally {
@@ -647,7 +721,7 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
     assert.deepEqual(data.counts, {
       audioFound: 5,
       videoFound: 1,
-      totalCues: 22,
+      totalCues: 23,
       hasIdleVideo: true,
     });
 
@@ -869,7 +943,7 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
     }
   });
 
-  it("wires repository media/manifest.json with idleVideo, all 22 cue videos, and all 22 mapped audio tracks", async () => {
+  it("wires repository media/manifest.json with idleVideo, all 23 cue videos, and all 22 mapped audio tracks", async () => {
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const repoMediaDir = path.join(repoRoot, "media");
     const manifestRaw = await fsp.readFile(path.join(repoMediaDir, "manifest.json"), "utf8");
@@ -895,7 +969,7 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
     const audioMappedEntries = manifestEntries.filter(
       ([, entry]) => typeof entry.audio === "string" && entry.audio.length > 0,
     );
-    assert.equal(audioMappedEntries.length, 21);
+    assert.equal(audioMappedEntries.length, 22);
     assert.deepEqual(
       new Set(audioMappedEntries.map(([cueId]) => cueId)),
       new Set(CUES.filter((c) => c.id !== "credits_macabre").map((c) => c.id)),
@@ -915,9 +989,9 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
     });
     try {
       const catalog = await repoApp.scanMediaCatalog();
-      assert.equal(catalog.counts.totalCues, 22);
-      assert.equal(catalog.counts.audioFound, 21);
-      assert.equal(catalog.counts.videoFound, 22);
+      assert.equal(catalog.counts.totalCues, 23);
+      assert.equal(catalog.counts.audioFound, 22);
+      assert.equal(catalog.counts.videoFound, 23);
       assert.equal(catalog.counts.hasIdleVideo, true);
 
       let audioFiles = new Set();
@@ -957,7 +1031,7 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
     }
   });
 
-  it("resolves all 23 manifest-bound ceiling videos via /api/media and streams MP4 with HTTP 206 Range", async () => {
+  it("resolves all 24 manifest-bound ceiling videos via /api/media and streams MP4 with HTTP 206 Range", async () => {
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "chgk-video-suite-"));
     const tmpMediaDir = path.join(tmpDir, "media");
@@ -992,8 +1066,8 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
       assert.equal(data.idleVideoUrl, "/media/video/idle.mp4");
       assert.equal(data.idleVideoFile, "idle.mp4");
       assert.equal(data.counts.hasIdleVideo, true);
-      assert.equal(data.counts.videoFound, 22);
-      assert.equal(data.counts.totalCues, 22);
+      assert.equal(data.counts.videoFound, 23);
+      assert.equal(data.counts.totalCues, 23);
 
       for (const cue of CUES) {
         assert.equal(data.cues[cue.id].videoUrl, `/media/video/${cue.id}.mp4`);
@@ -1025,7 +1099,7 @@ describe("ChGK HTTP, Media Discovery, Range & SSE Server (server.mjs)", () => {
 });
 
 describe("Ceiling Video Generator v2 (scripts/generate_ceiling_videos.py)", () => {
-  it("exports 23 VIDEO_SPECS matching idle + CUES with high-contrast interior and exact #000000 borders", () => {
+  it("exports 24 VIDEO_SPECS matching idle + CUES with high-contrast interior and exact #000000 borders", () => {
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const scriptPath = path.join(repoRoot, "scripts", "generate_ceiling_videos.py");
 
@@ -1091,7 +1165,7 @@ describe("Ceiling Video Generator v2 (scripts/generate_ceiling_videos.py)", () =
     const report = JSON.parse(stdout);
 
     const expectedIds = ["idle", ...CUES.map((c) => c.id)];
-    assert.equal(report.count, 23);
+    assert.equal(report.count, 24);
     assert.equal(report.ids.length, expectedIds.length);
     assert.deepEqual(new Set(report.ids), new Set(expectedIds));
 

@@ -732,6 +732,7 @@ export function createChgkServer({
     transition: null,
     transitionSeq: 0,
     fadeDurationMs: 700,
+    echoCutMs: 1200,
     masterVolume: 0.9,
     score: { znatoki: 0, viewers: 0 },
     mediaVersion: 0,
@@ -893,6 +894,10 @@ export function createChgkServer({
     const nextFade = parseFiniteNumber(parsed.fadeDurationMs);
     if (nextFade !== null) {
       syncState.fadeDurationMs = nextFade;
+    }
+    const nextEchoCut = parseFiniteNumber(parsed.echoCutMs);
+    if (nextEchoCut !== null) {
+      syncState.echoCutMs = Math.min(6000, Math.max(0, Math.round(nextEchoCut)));
     }
     const nextVol = parseFiniteNumber(parsed.masterVolume);
     if (nextVol !== null) {

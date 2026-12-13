@@ -6,10 +6,75 @@
 import { getCueById } from "./catalog.js";
 
 const NOISE_BUFFER_CACHE = new WeakMap();
+const ECHO_DUST_IR_CACHE = new WeakMap();
 const MIN_EXP_GAIN = 0.0001;
 
 function clamp(val, min, max) {
   return Math.min(max, Math.max(min, val));
+}
+
+function getEchoDustImpulseBuffer(ctx, durationSec = 3.4) {
+  let buffer = ECHO_DUST_IR_CACHE.get(ctx);
+  if (buffer) {
+    return buffer;
+  }
+  const sampleRate = Math.max(8000, Number(ctx.sampleRate) || 44100);
+  const length = Math.max(1, Math.floor(sampleRate * durationSec));
+  buffer = ctx.createBuffer(2, length, sampleRate);
+
+  const tapTimes = [0.023, 0.047, 0.079, 0.118, 0.167];
+  const tapAmps = [0.38, 0.30, 0.23, 0.17, 0.12];
+
+  for (let ch = 0; ch < 2; ch += 1) {
+    const data = buffer.getChannelData(ch);
+    let seed = (0xc46c2026 ^ (ch === 0 ? 0 : 0x9e3779b9)) >>> 0;
+    if (seed === 0) {
+      seed = 0x12345678;
+    }
+    let lp = 0;
+    for (let i = 0; i < length; i += 1) {
+      seed ^= (seed << 13) >>> 0;
+      seed ^= seed >>> 17;
+      seed ^= (seed << 5) >>> 0;
+      const raw = ((seed >>> 0) / 0xffffffff) * 2 - 1;
+      const t = i / sampleRate;
+      const bloom = clamp(t / 0.025, 0, 1);
+      const env = 0.55 * Math.exp(-t / 0.85) + 0.45 * Math.exp(-t / 1.65);
+      const alpha = clamp(0.82 - 0.68 * (t / durationSec), 0.10, 0.85);
+      lp += alpha * (raw - lp);
+      data[i] = lp * bloom * env;
+    }
+    for (let k = 0; k < tapTimes.length; k += 1) {
+      const idx = Math.floor((tapTimes[k] + ch * 0.0045) * sampleRate);
+      if (idx >= 0 && idx < length) {
+        const sign = (k + ch) % 2 === 0 ? 1 : -1;
+        data[idx] += sign * tapAmps[k];
+      }
+    }
+  }
+
+  let peak = 0;
+  for (let ch = 0; ch < 2; ch += 1) {
+    const data = buffer.getChannelData(ch);
+    for (let i = 0; i < length; i += 1) {
+      const absVal = Math.abs(data[i]);
+      if (absVal > peak) {
+        peak = absVal;
+      }
+    }
+  }
+  if (peak > 1e-6) {
+    const scale = 0.55 / peak;
+    for (let ch = 0; ch < 2; ch += 1) {
+      const data = buffer.getChannelData(ch);
+      for (let i = 0; i < length; i += 1) {
+        data[i] *= scale;
+      }
+    }
+  }
+
+  ECHO_DUST_IR_CACHE.set(ctx, buffer);
+  return buffer;
 }
 
 function getNoiseBuffer(ctx, durationSec = 2) {
@@ -1051,6 +1116,51 @@ export const SYNTH_PRESETS = Object.freeze({
     return { nodes, stopAtSec: total };
   },
 
+  award_fanfare(ctx, destination, cue, startTime) {
+    const nodes = [];
+    const total = cue.durationSec;
+    // Ceremonial brass fanfare: Bb -> F -> Gm -> C -> F/Bb resolution
+    const progression = [
+      [233.08, 293.66, 349.23, 466.16],
+      [174.61, 220.0, 261.63, 349.23],
+      [196.0, 233.08, 293.66, 392.0],
+      [261.63, 329.63, 392.0, 523.25],
+      [233.08, 349.23, 466.16, 587.33],
+    ];
+    buildPatternLoop(ctx, destination, nodes, startTime, total, 2.5, (i, t, dur) => {
+      scheduleChord(ctx, destination, nodes, {
+        freqs: progression[i % progression.length],
+        start: t,
+        duration: dur,
+        type: "sawtooth",
+        filterFreq: 2400,
+        peak: 0.22,
+        attack: 0.03,
+        release: 0.3,
+      });
+      scheduleTimpani(ctx, destination, nodes, {
+        freq: i % 2 === 0 ? 58.27 : 87.31,
+        start: t,
+        duration: 0.65,
+        peak: 0.24,
+      });
+    });
+    const trumpetArp = [466.16, 587.33, 698.46, 932.33];
+    buildPatternLoop(ctx, destination, nodes, startTime, total, 0.65, (i, t, dur) => {
+      scheduleTone(ctx, destination, nodes, {
+        freq: trumpetArp[i % trumpetArp.length],
+        type: "sawtooth",
+        start: t,
+        duration: Math.min(0.42, dur),
+        peak: 0.14,
+        attack: 0.015,
+        release: 0.12,
+        filterFreq: 2800,
+      });
+    });
+    return { nodes, stopAtSec: total };
+  },
+
   credits_macabre(ctx, destination, cue, startTime) {
     const nodes = [];
     const total = cue.durationSec;
@@ -1110,6 +1220,7 @@ export class ChgkAudioEngine {
   #onFadeComplete;
   #onPreloadProgress;
   #masterVolume;
+  #echoCutMs;
   #ctx = null;
   #masterGain = null;
   #keepAliveOsc = null;
@@ -1120,6 +1231,7 @@ export class ChgkAudioEngine {
   #preloadStats = { preloadedCount: 0, totalAudioFiles: 0, loading: false };
   #activeVoices = new Map();
   #fadingVoices = new Set();
+  #activeEchoTails = new Set();
   #nextVoiceId = 0;
   #disposed = false;
 
@@ -1128,12 +1240,42 @@ export class ChgkAudioEngine {
     onFadeComplete = null,
     onPreloadProgress = null,
     initialVolume = 0.9,
+    initialEchoCutMs = 1200,
   } = {}) {
     this.#onNaturalEnd = typeof onNaturalEnd === "function" ? onNaturalEnd : null;
     this.#onFadeComplete = typeof onFadeComplete === "function" ? onFadeComplete : null;
     this.#onPreloadProgress = typeof onPreloadProgress === "function" ? onPreloadProgress : null;
     const vol = Number(initialVolume);
     this.#masterVolume = Number.isFinite(vol) ? clamp(vol, 0, 1) : 0.9;
+    const rawCut =
+      initialEchoCutMs !== null &&
+      initialEchoCutMs !== undefined &&
+      initialEchoCutMs !== "" &&
+      typeof initialEchoCutMs !== "boolean"
+        ? Number(initialEchoCutMs)
+        : Number.NaN;
+    this.#echoCutMs = Number.isFinite(rawCut) ? clamp(Math.round(rawCut), 0, 6000) : 1200;
+  }
+
+  getEchoCutMs() {
+    return this.#echoCutMs;
+  }
+
+  setEchoCutMs(ms) {
+    if (
+      ms !== null &&
+      ms !== undefined &&
+      ms !== "" &&
+      typeof ms !== "boolean" &&
+      Number.isFinite(Number(ms))
+    ) {
+      this.#echoCutMs = clamp(Math.round(Number(ms)), 0, 6000);
+    }
+    return this.#echoCutMs;
+  }
+
+  getActiveEchoTailCount() {
+    return this.#activeEchoTails.size;
   }
 
   getAudioContext() {
@@ -1394,17 +1536,28 @@ export class ChgkAudioEngine {
         });
         break;
       case "FADE_OUT_TO_IDLE":
-        this.fadeOutVoice(command.fadeOutCueId, command.fadeDurationMs);
+        this.fadeOutVoice(command.fadeOutCueId, command.fadeDurationMs, {
+          withEchoCut: true,
+          echoCutMs: command.echoCutMs ?? this.#echoCutMs,
+        });
         break;
-      case "CROSSFADE":
-        this.fadeOutVoice(command.fadeOutCueId, command.fadeDurationMs);
+      case "CROSSFADE": {
+        const hasOutgoingAudio = Boolean(
+          command.fadeOutCueId && this.#activeVoices.has(command.fadeOutCueId),
+        );
+        this.fadeOutVoice(command.fadeOutCueId, command.fadeDurationMs, { withEchoCut: false });
         void this.startCue(command.cueId, {
-          isCrossfade: true,
+          isCrossfade: hasOutgoingAudio,
           fadeDurationMs: command.fadeDurationMs,
           offsetSec,
         });
         break;
+      }
+      case "ECHO_CUT_CHANGED":
+        this.setEchoCutMs(command.echoCutMs);
+        break;
       case "PANIC_FADE_ALL":
+        this.#duckActiveEchoTails(0.2);
         this.fadeOutAll(command.fadeDurationMs);
         break;
       default:
@@ -1433,8 +1586,10 @@ export class ChgkAudioEngine {
       return;
     }
 
+    this.#duckActiveEchoTails(0.22);
+
     if (this.#activeVoices.has(cueId)) {
-      this.fadeOutVoice(cueId, Math.min(200, fadeDurationMs));
+      this.fadeOutVoice(cueId, Math.min(200, fadeDurationMs), { withEchoCut: false });
     }
 
     const safeOffsetSec = Math.max(0, Number(offsetSec) || 0);
@@ -1442,11 +1597,16 @@ export class ChgkAudioEngine {
     voiceGain.gain.setValueAtTime(1.0, ctx.currentTime);
     voiceGain.connect(this.#masterGain);
 
+    const sourceBus = ctx.createGain();
+    sourceBus.gain.setValueAtTime(1.0, ctx.currentTime);
+    sourceBus.connect(voiceGain);
+
     const voice = {
       voiceId: ++this.#nextVoiceId,
       cueId,
       cue,
       gainNode: voiceGain,
+      sourceBus,
       nodes: [],
       audioEl: null,
       bufferSource: null,
@@ -1492,6 +1652,21 @@ export class ChgkAudioEngine {
     }
   }
 
+  #applyFadeInEnvelope(gainParam, now, isCrossfade, fadeDurationMs) {
+    gainParam.cancelScheduledValues(now);
+    if (!isCrossfade) {
+      gainParam.setValueAtTime(1.0, now);
+      return;
+    }
+    const fadeInSec = clamp((Number(fadeDurationMs) || 700) * 0.22, 80, 320) / 1000;
+    gainParam.setValueAtTime(0.18, now);
+    for (let k = 1; k <= 8; k += 1) {
+      const u = k / 8;
+      const val = 0.18 + 0.82 * Math.sin(0.5 * Math.PI * u);
+      gainParam.linearRampToValueAtTime(val, now + fadeInSec * u);
+    }
+  }
+
   #startBufferVoice(voice, cue, buffer, isCrossfade, fadeDurationMs, offsetSec = 0) {
     const ctx = this.#ctx;
     if (!ctx || voice.isFading || voice.disposed || this.#disposed) {
@@ -1500,16 +1675,13 @@ export class ChgkAudioEngine {
 
     const bufSource = ctx.createBufferSource();
     bufSource.buffer = buffer;
-    bufSource.connect(voice.gainNode);
+    bufSource.connect(voice.sourceBus);
 
     const bufDuration = Math.max(0.05, Number(buffer.duration) || cue.durationSec);
     const safeOffset = clamp(offsetSec, 0, Math.max(0, bufDuration - 0.02));
     const now = ctx.currentTime;
-    const rampSec = (isCrossfade ? Math.min(250, fadeDurationMs) : 15) / 1000;
 
-    voice.gainNode.gain.cancelScheduledValues(now);
-    voice.gainNode.gain.setValueAtTime(MIN_EXP_GAIN, now);
-    voice.gainNode.gain.exponentialRampToValueAtTime(1.0, now + Math.max(0.005, rampSec));
+    this.#applyFadeInEnvelope(voice.gainNode.gain, now, isCrossfade, fadeDurationMs);
 
     voice.source = "buffer";
     voice.bufferSource = bufSource;
@@ -1543,7 +1715,7 @@ export class ChgkAudioEngine {
     let sourceNode;
     try {
       sourceNode = ctx.createMediaElementSource(audioEl);
-      sourceNode.connect(voice.gainNode);
+      sourceNode.connect(voice.sourceBus);
     } catch {
       this.#startSynthVoice(voice, cue, isCrossfade, fadeDurationMs, offsetSec);
       return;
@@ -1571,11 +1743,8 @@ export class ChgkAudioEngine {
       audioEl.addEventListener?.("loadedmetadata", applyOffset, { once: true });
     }
 
-    const rampSec = (isCrossfade ? Math.min(250, fadeDurationMs) : 15) / 1000;
     const now = ctx.currentTime;
-    voice.gainNode.gain.cancelScheduledValues(now);
-    voice.gainNode.gain.setValueAtTime(MIN_EXP_GAIN, now);
-    voice.gainNode.gain.exponentialRampToValueAtTime(1.0, now + Math.max(0.005, rampSec));
+    this.#applyFadeInEnvelope(voice.gainNode.gain, now, isCrossfade, fadeDurationMs);
 
     let started = false;
     let fellBack = false;
@@ -1641,7 +1810,6 @@ export class ChgkAudioEngine {
 
     const presetFn = SYNTH_PRESETS[cue.synthPreset] ?? SYNTH_PRESETS.gong;
     const startTime = ctx.currentTime;
-    const rampSec = (isCrossfade ? Math.min(250, fadeDurationMs) : 15) / 1000;
     const isTimerPreset = cue.synthPreset === "minute_60" || cue.synthPreset === "blitz_20";
     const clampedOffset = clamp(
       Number(offsetSec) || 0,
@@ -1649,21 +1817,19 @@ export class ChgkAudioEngine {
       isTimerPreset ? cue.durationSec : Math.max(0, cue.durationSec - 0.05),
     );
 
-    voice.gainNode.gain.cancelScheduledValues(startTime);
-    voice.gainNode.gain.setValueAtTime(MIN_EXP_GAIN, startTime);
-    voice.gainNode.gain.exponentialRampToValueAtTime(1.0, startTime + Math.max(0.005, rampSec));
+    this.#applyFadeInEnvelope(voice.gainNode.gain, startTime, isCrossfade, fadeDurationMs);
 
     let built;
     if (isTimerPreset) {
-      built = presetFn(ctx, voice.gainNode, cue, startTime, clampedOffset);
+      built = presetFn(ctx, voice.sourceBus, cue, startTime, clampedOffset);
     } else if (clampedOffset > 0) {
       const remainingCue = {
         ...cue,
         durationSec: Math.max(0.05, cue.durationSec - clampedOffset),
       };
-      built = presetFn(ctx, voice.gainNode, remainingCue, startTime);
+      built = presetFn(ctx, voice.sourceBus, remainingCue, startTime);
     } else {
-      built = presetFn(ctx, voice.gainNode, cue, startTime);
+      built = presetFn(ctx, voice.sourceBus, cue, startTime);
     }
 
     voice.nodes.push(...(built?.nodes ?? []));
@@ -1681,7 +1847,136 @@ export class ChgkAudioEngine {
     }, Math.round(voice.stopAtSec * 1000));
   }
 
-  fadeOutVoice(cueId, fadeDurationMs = 700) {
+  #disposeEchoTail(tail) {
+    if (!tail) {
+      return;
+    }
+    if (tail.timer !== null) {
+      clearTimeout(tail.timer);
+      tail.timer = null;
+    }
+    this.#activeEchoTails.delete(tail);
+    for (const node of tail.nodes) {
+      try {
+        node?.disconnect?.();
+      } catch {
+        // Ignore disconnect errors
+      }
+    }
+    tail.nodes.length = 0;
+  }
+
+  #duckActiveEchoTails(duckSec = 0.22) {
+    if (this.#activeEchoTails.size === 0) {
+      return;
+    }
+    const safeDuckSec = Math.max(0.02, Number(duckSec) || 0.22);
+    const now = this.#ctx?.currentTime ?? 0;
+    for (const tail of [...this.#activeEchoTails]) {
+      if (tail.ducked) {
+        continue;
+      }
+      tail.ducked = true;
+      if (tail.timer !== null) {
+        clearTimeout(tail.timer);
+        tail.timer = null;
+      }
+      if (this.#ctx && tail.wetOutGain?.gain) {
+        const g = tail.wetOutGain.gain;
+        const curVal = Number.isFinite(g.value) ? clamp(g.value, 0, 1.5) : 0.95;
+        g.cancelScheduledValues(now);
+        g.setValueAtTime(curVal, now);
+        g.linearRampToValueAtTime(0, now + safeDuckSec);
+      }
+      tail.timer = setTimeout(
+        () => this.#disposeEchoTail(tail),
+        Math.round(safeDuckSec * 1000) + 40,
+      );
+    }
+  }
+
+  #spawnEchoDustTail(ctx, voice, now, effectiveCutSec, antiPopSec, dryValAtCut) {
+    if (
+      !voice.sourceBus ||
+      !this.#masterGain ||
+      typeof ctx.createConvolver !== "function" ||
+      typeof ctx.createBiquadFilter !== "function" ||
+      typeof ctx.createBuffer !== "function"
+    ) {
+      return;
+    }
+
+    const sendGain = ctx.createGain();
+    voice.sourceBus.connect(sendGain);
+
+    const sendOpenAt = Math.max(now, now + effectiveCutSec - 0.22);
+    const sendPeak = clamp(Math.max(0.34, dryValAtCut * 0.88), 0.30, 0.90);
+    if (sendOpenAt > now + 0.002) {
+      sendGain.gain.setValueAtTime(0, now);
+      sendGain.gain.setValueAtTime(0, sendOpenAt);
+    } else {
+      sendGain.gain.setValueAtTime(sendPeak * 0.45, now);
+    }
+    sendGain.gain.linearRampToValueAtTime(sendPeak, now + effectiveCutSec);
+    sendGain.gain.linearRampToValueAtTime(0, now + effectiveCutSec + antiPopSec);
+
+    const hpFilter = ctx.createBiquadFilter();
+    hpFilter.type = "highpass";
+    hpFilter.frequency.setValueAtTime(260, now);
+    hpFilter.Q.setValueAtTime(0.7, now);
+
+    const convolver = ctx.createConvolver();
+    convolver.buffer = getEchoDustImpulseBuffer(ctx);
+
+    const lpSweep = ctx.createBiquadFilter();
+    lpSweep.type = "lowpass";
+    lpSweep.frequency.setValueAtTime(3000, now);
+    lpSweep.frequency.setValueAtTime(3000, now + effectiveCutSec);
+    lpSweep.frequency.linearRampToValueAtTime(520, now + effectiveCutSec + 3.2);
+
+    const wetOutGain = ctx.createGain();
+    wetOutGain.gain.setValueAtTime(0.95, now);
+    wetOutGain.gain.setValueAtTime(0.95, now + effectiveCutSec + 0.2);
+    for (let k = 1; k <= 8; k += 1) {
+      const u = k / 8;
+      const val = k === 8 ? 0 : 0.95 * Math.pow(Math.cos(0.5 * Math.PI * u), 2);
+      wetOutGain.gain.linearRampToValueAtTime(val, now + effectiveCutSec + 0.2 + 3.25 * u);
+    }
+
+    sendGain.connect(hpFilter);
+    hpFilter.connect(convolver);
+    convolver.connect(lpSweep);
+    lpSweep.connect(wetOutGain);
+    wetOutGain.connect(this.#masterGain);
+
+    const nodes = [sendGain, hpFilter, convolver, lpSweep, wetOutGain];
+
+    if (typeof ctx.createDelay === "function") {
+      const delayNode = ctx.createDelay(0.5);
+      delayNode.delayTime.setValueAtTime(0.185, now);
+      const delayTapGain = ctx.createGain();
+      delayTapGain.gain.setValueAtTime(0.30, now);
+      const delayDirectGain = ctx.createGain();
+      delayDirectGain.gain.setValueAtTime(0.16, now);
+
+      hpFilter.connect(delayNode);
+      delayNode.connect(delayTapGain);
+      delayTapGain.connect(convolver);
+      delayTapGain.connect(delayDirectGain);
+      delayDirectGain.connect(lpSweep);
+
+      nodes.push(delayNode, delayTapGain, delayDirectGain);
+    }
+
+    const tail = { wetOutGain, nodes, timer: null, ducked: false };
+    this.#activeEchoTails.add(tail);
+    tail.timer = setTimeout(
+      () => this.#disposeEchoTail(tail),
+      Math.round((effectiveCutSec + 3.6) * 1000),
+    );
+  }
+
+  fadeOutVoice(cueId, fadeDurationMs = 700, { withEchoCut = false, echoCutMs = undefined } = {}) {
     const voice = this.#activeVoices.get(cueId);
     if (!voice || voice.isFading || voice.disposed) {
       return;
@@ -1705,13 +2000,58 @@ export class ChgkAudioEngine {
     }
 
     const fadeMs = Math.max(20, Number.isFinite(Number(fadeDurationMs)) ? Number(fadeDurationMs) : 700);
+    const cos2 = (startVal, t, fadeSec) =>
+      startVal * Math.pow(Math.cos(0.5 * Math.PI * clamp(t / fadeSec, 0, 1)), 2);
+
+    let timerDelayMs = fadeMs + 60;
+
     if (this.#ctx) {
       const now = this.#ctx.currentTime;
       const gainParam = voice.gainNode.gain;
-      const currentVal = Math.max(MIN_EXP_GAIN, gainParam.value);
-      gainParam.cancelScheduledValues(now);
-      gainParam.setValueAtTime(currentVal, now);
-      gainParam.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + Math.max(0.02, fadeMs / 1000));
+      const startVal = clamp(
+        Number.isFinite(gainParam.value) && gainParam.value > 0 ? gainParam.value : 1.0,
+        0.0001,
+        1.5,
+      );
+
+      if (!withEchoCut) {
+        const fadeSec = Math.max(0.02, fadeMs / 1000);
+        gainParam.cancelScheduledValues(now);
+        gainParam.setValueAtTime(startVal, now);
+        for (let k = 1; k <= 16; k += 1) {
+          const tK = fadeSec * (k / 16);
+          const val = k === 16 ? 0 : cos2(startVal, tK, fadeSec);
+          gainParam.linearRampToValueAtTime(val, now + tK);
+        }
+        timerDelayMs = fadeMs + 60;
+      } else {
+        const fadeSec = Math.max(0.05, fadeMs / 1000);
+        const hasValidCut =
+          echoCutMs !== null &&
+          echoCutMs !== undefined &&
+          echoCutMs !== "" &&
+          typeof echoCutMs !== "boolean" &&
+          Number.isFinite(Number(echoCutMs));
+        const rawCutMs = hasValidCut ? clamp(Number(echoCutMs), 0, 6000) : this.#echoCutMs;
+        const rawCutSec = rawCutMs / 1000;
+        const effectiveCutSec =
+          rawCutSec >= fadeSec ? Math.max(0.045, fadeSec * 0.88) : Math.max(0.045, rawCutSec);
+        const antiPopSec = Math.min(0.045, Math.max(0.015, fadeSec * 0.25));
+
+        gainParam.cancelScheduledValues(now);
+        gainParam.setValueAtTime(startVal, now);
+        const nSteps = Math.max(2, Math.min(16, Math.ceil((effectiveCutSec / fadeSec) * 16)));
+        for (let k = 1; k <= nSteps; k += 1) {
+          const tK = effectiveCutSec * (k / nSteps);
+          const val = cos2(startVal, tK, fadeSec);
+          gainParam.linearRampToValueAtTime(val, now + tK);
+        }
+        const dryValAtCut = cos2(startVal, effectiveCutSec, fadeSec);
+        gainParam.linearRampToValueAtTime(0, now + effectiveCutSec + antiPopSec);
+
+        this.#spawnEchoDustTail(this.#ctx, voice, now, effectiveCutSec, antiPopSec, dryValAtCut);
+        timerDelayMs = Math.min(fadeMs, Math.round((effectiveCutSec + antiPopSec) * 1000)) + 50;
+      }
     }
 
     voice.fadeTimer = setTimeout(() => {
@@ -1721,12 +2061,12 @@ export class ChgkAudioEngine {
       if (!hasMoreFades && !this.#disposed) {
         this.#onFadeComplete?.(cueId);
       }
-    }, fadeMs + 60);
+    }, timerDelayMs);
   }
 
   fadeOutAll(fadeDurationMs = 700) {
     for (const cueId of [...this.#activeVoices.keys()]) {
-      this.fadeOutVoice(cueId, fadeDurationMs);
+      this.fadeOutVoice(cueId, fadeDurationMs, { withEchoCut: false });
     }
   }
 
@@ -1833,6 +2173,11 @@ export class ChgkAudioEngine {
     }
     voice.nodes.length = 0;
     try {
+      voice.sourceBus?.disconnect?.();
+    } catch {
+      // Ignore disconnect errors
+    }
+    try {
       voice.gainNode.disconnect();
     } catch {
       // Ignore disconnect errors
@@ -1843,6 +2188,9 @@ export class ChgkAudioEngine {
     this.#disposed = true;
     this.#decodedBuffers.clear();
     this.#preloadStats = { preloadedCount: 0, totalAudioFiles: 0, loading: false };
+    for (const tail of [...this.#activeEchoTails]) {
+      this.#disposeEchoTail(tail);
+    }
     for (const voice of this.#activeVoices.values()) {
       this.#disposeVoice(voice);
     }

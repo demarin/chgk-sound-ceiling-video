@@ -67,11 +67,18 @@
         <input id="slider-master-volume" type="range" min="0" max="100" step="1" value="90">
       </div>
 
-      <div class="slider-group">
+      <div class="slider-group" title="Длительность плавного затухания (общая для кроссфейда и повторного клика)">
         <label for="slider-fade-duration" class="slider-label">
-          Кроссфейд <strong id="label-fade-duration" class="slider-value">700 мс</strong>
+          Затухание <strong id="label-fade-duration" class="slider-value">1.8 с</strong>
         </label>
-        <input id="slider-fade-duration" type="range" min="200" max="2500" step="50" value="700">
+        <input id="slider-fade-duration" type="range" min="200" max="8000" step="100" value="1800">
+      </div>
+
+      <div class="slider-group" title="Секунда, на которой при повторном клике мелодия обрывается и уходит в эхо-пыль">
+        <label for="slider-echo-cut" class="slider-label">
+          Обрыв в эхо <strong id="label-echo-cut" class="slider-value">1.2 с</strong>
+        </label>
+        <input id="slider-echo-cut" type="range" min="0" max="6000" step="100" value="1200">
       </div>
 
       <label class="hotkey-toggle">
@@ -100,7 +107,7 @@
         </div>
         <div id="ceiling-preview-stage" class="ceiling-preview-stage"></div>
         <p class="preview-dock-hint">
-          Повторный клик по активному сигналу — плавный Fade Out в фон. Клик по другому — одновременный Crossfade.
+          Повторный клик по активному сигналу — затухание с обрывом в эхо. Клик по другому — быстрый Crossfade.
         </p>
       </aside>
     </section>

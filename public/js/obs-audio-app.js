@@ -178,6 +178,16 @@ function initObsAudioApp() {
       audioEngine.setMasterVolume(Number(state.masterVolume));
     }
 
+    if (
+      state.echoCutMs !== null &&
+      state.echoCutMs !== undefined &&
+      state.echoCutMs !== "" &&
+      typeof state.echoCutMs !== "boolean" &&
+      Number.isFinite(Number(state.echoCutMs))
+    ) {
+      audioEngine.setEchoCutMs(Number(state.echoCutMs));
+    }
+
     const incomingMediaVer = Number.isFinite(Number(state.mediaVersion))
       ? Number(state.mediaVersion)
       : -1;
@@ -211,6 +221,14 @@ function initObsAudioApp() {
     const fadeDurationMs = Number.isFinite(Number(state.fadeDurationMs))
       ? Number(state.fadeDurationMs)
       : 700;
+    const echoCutMs =
+      state.echoCutMs !== null &&
+      state.echoCutMs !== undefined &&
+      state.echoCutMs !== "" &&
+      typeof state.echoCutMs !== "boolean" &&
+      Number.isFinite(Number(state.echoCutMs))
+        ? Number(state.echoCutMs)
+        : audioEngine.getEchoCutMs();
 
     if (isInitial || isFirst || isNewSession || isSeqJump) {
       const waitStartMs = Date.now();
@@ -254,7 +272,11 @@ function initObsAudioApp() {
           audioEngine.executeCommand({
             ...cmd,
             fadeDurationMs: cmd.fadeDurationMs ?? fadeDurationMs,
+            echoCutMs: cmd.echoCutMs ?? echoCutMs,
           });
+          break;
+        case "ECHO_CUT_CHANGED":
+          audioEngine.setEchoCutMs(cmd.echoCutMs ?? echoCutMs);
           break;
         case "NATURAL_END_TO_IDLE":
           audioEngine.fadeOutAll(150);

@@ -1875,4 +1875,56 @@ describe("Stage 09 — Structured Diagnostic Logging (/api/logs & logs/chgk.log)
       await fsp.rm(tmpLogDir, { recursive: true, force: true });
     }
   });
+
+  it("clamps echoCutMs on POST /api/sync (-50->0, 9999->6000, 1450->1450) and broadcasts via SSE and WS", async () => {
+    const syncApp = createChgkServer({ rootDir: ROOT_DIR, keepAliveMs: 0, enableFileLogging: false });
+    let syncPort;
+    await new Promise((resolve) => {
+      syncApp.server.listen(0, "127.0.0.1", () => {
+        syncPort = syncApp.server.address().port;
+        resolve();
+      });
+    });
+
+    const sse = await openSseClient(syncPort, "/api/events");
+    const ws = await connectRawWebSocket(syncPort, "/ws?role=obs&clientId=obs-echo-cut-test");
+
+    try {
+      const initialSse = await sse.nextEvent();
+      assert.equal(initialSse.event, "sync");
+      assert.equal(initialSse.data.echoCutMs, 1200);
+      const welcome = await ws.nextJson("WELCOME");
+      assert.equal(welcome.state.echoCutMs, 1200);
+      const sseObsConnect = await sse.nextEvent();
+      assert.equal(sseObsConnect.event, "obs");
+
+      for (const [inputMs, expectedMs] of [
+        [-50, 0],
+        [9999, 6000],
+        [1450, 1450],
+      ]) {
+        const res = await httpRequest({
+          port: syncPort,
+          method: "POST",
+          reqPath: "/api/sync",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ echoCutMs: inputMs }),
+        });
+        assert.equal(res.statusCode, 200);
+        const body = JSON.parse(res.text);
+        assert.equal(body.state.echoCutMs, expectedMs);
+
+        const sseEv = await sse.nextEvent();
+        assert.equal(sseEv.event, "sync");
+        assert.equal(sseEv.data.echoCutMs, expectedMs);
+
+        const wsMsg = await ws.nextJson("SYNC_STATE");
+        assert.equal(wsMsg.state.echoCutMs, expectedMs);
+      }
+    } finally {
+      sse.close();
+      await ws.close();
+      await syncApp.close();
+    }
+  });
 });

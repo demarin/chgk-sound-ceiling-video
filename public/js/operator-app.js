@@ -380,6 +380,11 @@ export class ScreenTargetController {
   }
 }
 
+function formatSecondsLabel(ms) {
+  const safeMs = Number.isFinite(Number(ms)) ? Number(ms) : 0;
+  return `${(safeMs / 1000).toFixed(1)} с`;
+}
+
 function formatTimeSec(sec) {
   const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
   const totalTenths = Math.floor(safe * 10 + 1e-6);
@@ -522,6 +527,8 @@ function initOperatorApp() {
   const labelMasterVolume = document.getElementById("label-master-volume");
   const sliderFadeDuration = document.getElementById("slider-fade-duration");
   const labelFadeDuration = document.getElementById("label-fade-duration");
+  const sliderEchoCut = document.getElementById("slider-echo-cut");
+  const labelEchoCut = document.getElementById("label-echo-cut");
   const toggleHotkeys = document.getElementById("toggle-hotkeys");
   const selectProjectorDisplay = document.getElementById("select-projector-display");
   const btnDetectDisplays = document.getElementById("btn-detect-displays");
@@ -594,13 +601,15 @@ function initOperatorApp() {
   const previewVideoEngine = new ChgkVideoEngine(previewStageEl, { isPreview: true });
 
   const controller = new TransitionController({
-    fadeDurationMs: Number(sliderFadeDuration?.value ?? 700),
+    fadeDurationMs: Number(sliderFadeDuration?.value ?? 1800),
+    echoCutMs: Number(sliderEchoCut?.value ?? 1200),
   });
 
   let preloadChain = Promise.resolve();
 
   const audioEngine = new ChgkAudioEngine({
     initialVolume: masterVolume,
+    initialEchoCutMs: controller.getEchoCutMs(),
     onNaturalEnd: (cueId) => {
       controller.notifyTrackEnded(cueId);
     },
@@ -672,6 +681,7 @@ function initOperatorApp() {
       transition: transitionPayload,
       transitionSeq: snapshot.transitionSeq,
       fadeDurationMs: snapshot.fadeDurationMs,
+      echoCutMs: controller.getEchoCutMs(),
       masterVolume,
       score: { ...score },
       mediaVersion,
@@ -948,10 +958,10 @@ function initOperatorApp() {
           card.hintEl.textContent = "Видео титров (цикл) · Клик → вернуть фон";
           card.progressFill.style.width = "100%";
         } else if (audioEnded) {
-          card.hintEl.textContent = "Видео паузы (цикл) · Клик → вернуть фон";
+          card.hintEl.textContent = "Видео (цикл) · Клик → вернуть фон";
           card.progressFill.style.width = "100%";
         } else {
-          card.hintEl.textContent = "Повторный клик → плавный Fade Out";
+          card.hintEl.textContent = "Повторный клик → обрыв в эхо";
         }
       } else if (fadingSet.has(cueId)) {
         card.el.dataset.state = "fading";
@@ -979,9 +989,9 @@ function initOperatorApp() {
       if (activeCue?.visualOnly) {
         nowPlayingSubtitle.textContent = `${activeCue.subtitle} · Без звука, видео идёт по кругу`;
       } else if (activeCue && audioEnded) {
-        nowPlayingSubtitle.textContent = `${activeCue.subtitle} · Аудио завершено, видео паузы идёт по кругу`;
+        nowPlayingSubtitle.textContent = `${activeCue.subtitle} · Аудио завершено, видео на потолке идёт по кругу`;
       } else if (activeCue) {
-        nowPlayingSubtitle.textContent = `${activeCue.subtitle} · Повторный клик — плавный Fade Out`;
+        nowPlayingSubtitle.textContent = `${activeCue.subtitle} · Повторный клик — обрыв в эхо`;
       } else {
         nowPlayingSubtitle.textContent = "Нажмите любую кнопку сигнала или горячую клавишу";
       }
@@ -1159,9 +1169,17 @@ function initOperatorApp() {
   sliderFadeDuration?.addEventListener("input", () => {
     const ms = Number(sliderFadeDuration.value);
     if (labelFadeDuration) {
-      labelFadeDuration.textContent = `${ms} мс`;
+      labelFadeDuration.textContent = formatSecondsLabel(ms);
     }
     controller.setFadeDurationMs(ms);
+  });
+
+  sliderEchoCut?.addEventListener("input", () => {
+    const ms = Number(sliderEchoCut.value);
+    if (labelEchoCut) {
+      labelEchoCut.textContent = formatSecondsLabel(ms);
+    }
+    controller.setEchoCutMs(ms);
   });
 
   btnRefreshMedia?.addEventListener("click", () => {

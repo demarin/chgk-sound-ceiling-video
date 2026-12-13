@@ -7,7 +7,11 @@ import { CUE_BY_ID, IDLE_CEILING_VIDEO } from "./catalog.js";
 
 export const DEFAULT_FADE_DURATION_MS = 700;
 export const MIN_FADE_DURATION_MS = 100;
-export const MAX_FADE_DURATION_MS = 5000;
+export const MAX_FADE_DURATION_MS = 8000;
+
+export const DEFAULT_ECHO_CUT_MS = 1200;
+export const MIN_ECHO_CUT_MS = 0;
+export const MAX_ECHO_CUT_MS = 6000;
 
 function parseFiniteNumber(value) {
   if (value === null || value === undefined || value === "" || typeof value === "boolean") {
@@ -21,23 +25,38 @@ function clampFadeMs(num) {
   return Math.min(MAX_FADE_DURATION_MS, Math.max(MIN_FADE_DURATION_MS, Math.round(num)));
 }
 
+function clampEchoCutMs(num) {
+  return Math.min(MAX_ECHO_CUT_MS, Math.max(MIN_ECHO_CUT_MS, Math.round(num)));
+}
+
 export class TransitionController {
   #activeCueId = null;
   #fadingOutCueIds = new Set();
   #audioEnded = false;
   #fadeDurationMs;
+  #echoCutMs;
   #startedAtMs = null;
   #transitionSeq = 0;
   #nowFn;
   #listeners = new Set();
 
-  constructor({ fadeDurationMs = DEFAULT_FADE_DURATION_MS, nowFn = () => Date.now() } = {}) {
+  constructor({
+    fadeDurationMs = DEFAULT_FADE_DURATION_MS,
+    echoCutMs = DEFAULT_ECHO_CUT_MS,
+    nowFn = () => Date.now(),
+  } = {}) {
     if (typeof nowFn !== "function") {
       throw new TypeError("nowFn must be a function");
     }
     const parsedFade = parseFiniteNumber(fadeDurationMs);
     this.#fadeDurationMs = parsedFade === null ? DEFAULT_FADE_DURATION_MS : clampFadeMs(parsedFade);
+    const parsedEcho = parseFiniteNumber(echoCutMs);
+    this.#echoCutMs = parsedEcho === null ? DEFAULT_ECHO_CUT_MS : clampEchoCutMs(parsedEcho);
     this.#nowFn = nowFn;
+  }
+
+  getEchoCutMs() {
+    return this.#echoCutMs;
   }
 
   isAudioEnded() {
@@ -264,6 +283,30 @@ export class TransitionController {
 
     return {
       type: "FADE_DURATION_CHANGED",
+      fadeDurationMs: this.#fadeDurationMs,
+      ceilingVideoId: this.#activeCueId ?? IDLE_CEILING_VIDEO.id,
+      transitionSeq: this.#transitionSeq,
+    };
+  }
+
+  setEchoCutMs(ms) {
+    const parsed = parseFiniteNumber(ms);
+    if (parsed !== null) {
+      this.#echoCutMs = clampEchoCutMs(parsed);
+      const command = {
+        type: "ECHO_CUT_CHANGED",
+        echoCutMs: this.#echoCutMs,
+        fadeDurationMs: this.#fadeDurationMs,
+        ceilingVideoId: this.#activeCueId ?? IDLE_CEILING_VIDEO.id,
+        transitionSeq: this.#transitionSeq,
+      };
+      this.#emit(command);
+      return command;
+    }
+
+    return {
+      type: "ECHO_CUT_CHANGED",
+      echoCutMs: this.#echoCutMs,
       fadeDurationMs: this.#fadeDurationMs,
       ceilingVideoId: this.#activeCueId ?? IDLE_CEILING_VIDEO.id,
       transitionSeq: this.#transitionSeq,

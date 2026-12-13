@@ -325,7 +325,7 @@ select {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
+  gap: 10px;
   padding-top: 4px;
   border-top: 1px solid rgba(148, 163, 184, 0.1);
 }
@@ -353,7 +353,7 @@ select {
 }
 
 .slider-group input[type="range"] {
-  width: 115px;
+  width: 100px;
   accent-color: var(--accent-gold);
   cursor: pointer;
 }
