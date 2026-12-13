@@ -1293,15 +1293,16 @@ def shader_timer_60(g: GridGeometry, _tau: float, t: float) -> np.ndarray:
     web[:, :, 1] = (caustics * g_base + cusps * g_hi) * wm
     web[:, :, 2] = (caustics * b_base + cusps * b_hi) * wm
 
-    if t >= 50.8:
+    if t >= 50.6:
         prog_10s = min(1.0, max(0.0, (t - 51.0) / 10.0))
-        u = g.x_row / 1.55
-        v = g.y_col / 0.88
-        rho = np.sqrt(u * u + v * v).astype(np.float32)
-        wall_r = 0.90 - 0.72 * prog_10s
-        pulse = 0.75 + 0.25 * math.sin(TAU * 2.0 * (t - 51.0))
-        rim = np.exp(-(((rho - wall_r) / 0.068) ** 2)) * warn_mix * pulse * wm
-        inside_arena = (1.0 - 0.75 * _smoothstep(wall_r - 0.04, wall_r + 0.08, rho) * warn_mix).astype(np.float32)
+        om = 1.0 - prog_10s
+        # Exact true circle (g.r): smoothly sweeps in from outer wings (1.68) into full 360° circle (0.92)
+        # and contracts down to the central table rosette (0.14) while completely erasing waves outside!
+        wall_r = 0.14 + 0.78 * om + 0.76 * (om ** 4.5)
+        pulse = 0.78 + 0.22 * math.sin(TAU * 2.0 * (t - 51.0))
+        rim = np.exp(-(((g.r - wall_r) / 0.048) ** 2)) * warn_mix * pulse * wm
+        outside_cut = _smoothstep(wall_r - 0.015, wall_r + 0.040, g.r)
+        inside_arena = (1.0 - outside_cut * warn_mix).astype(np.float32)
         web *= inside_arena[:, :, None]
         if end_mix > 1e-4:
             web *= (1.0 - 0.7 * end_mix)
@@ -1340,18 +1341,22 @@ def shader_timer_20(g: GridGeometry, _tau: float, t: float) -> np.ndarray:
     g_hi = 0.98 * 0.46 * (1.0 - warn_mix) + 0.88 * 0.52 * warn_mix
     b_hi = 0.98 * 0.46 * (1.0 - warn_mix) + 0.44 * 0.52 * warn_mix
 
-    u = g.x_row / 1.55
-    v = g.y_col / 0.88
-    rho = np.sqrt(u * u + v * v).astype(np.float32)
     prog_20 = min(1.0, max(0.0, (t - 0.1) / 20.0))
-    wall_r = 0.92 - 0.72 * (prog_20 ** 1.4)
-    rim = np.exp(-(((rho - wall_r) / 0.060) ** 2)) * (0.45 + 0.75 * warn_mix) * g.wide_mask
-    inside = (1.0 - 0.65 * _smoothstep(wall_r - 0.03, wall_r + 0.08, rho)) * g.wide_mask
+    om = 1.0 - prog_20
+    # Exact true circle (g.r) eating all caustic waves & glints outside itself as space closes to the rosette
+    wall_r = 0.14 + 0.78 * om + 0.74 * (om ** 4.0)
+    pulse = 1.0 - 0.20 * warn_mix + 0.20 * warn_mix * math.sin(TAU * 2.5 * max(0.0, t - 15.0))
+    rim = np.exp(-(((g.r - wall_r) / 0.044) ** 2)) * (0.68 + 0.56 * warn_mix) * pulse * g.wide_mask
+    inside = (1.0 - _smoothstep(wall_r - 0.015, wall_r + 0.040, g.r)) * g.wide_mask
+
+    rim_r = 0.28 * (1.0 - warn_mix) + 1.00 * warn_mix
+    rim_g = 0.92 * (1.0 - warn_mix) + 0.72 * warn_mix
+    rim_b = 1.00 * (1.0 - warn_mix) + 0.22 * warn_mix
 
     web = np.empty((g.h, g.w, 3), dtype=np.float32)
-    web[:, :, 0] = (caustics * r_base + cusps * r_hi) * inside + rim * 1.00
-    web[:, :, 1] = (caustics * g_base + cusps * g_hi) * inside + rim * 0.74
-    web[:, :, 2] = (caustics * b_base + cusps * b_hi) * inside + rim * 0.24
+    web[:, :, 0] = (caustics * r_base + cusps * r_hi) * inside + rim * rim_r
+    web[:, :, 1] = (caustics * g_base + cusps * g_hi) * inside + rim * rim_g
+    web[:, :, 2] = (caustics * b_base + cusps * b_hi) * inside + rim * rim_b
 
     if t >= 20.05:
         dt_e = max(0.0, t - 20.1)

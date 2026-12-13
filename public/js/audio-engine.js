@@ -1658,11 +1658,11 @@ export class ChgkAudioEngine {
       gainParam.setValueAtTime(1.0, now);
       return;
     }
-    const fadeInSec = clamp((Number(fadeDurationMs) || 700) * 0.22, 80, 320) / 1000;
-    gainParam.setValueAtTime(0.18, now);
+    const fadeInSec = clamp((Number(fadeDurationMs) || 700) * 0.30, 120, 550) / 1000;
+    gainParam.setValueAtTime(0.08, now);
     for (let k = 1; k <= 8; k += 1) {
       const u = k / 8;
-      const val = 0.18 + 0.82 * Math.sin(0.5 * Math.PI * u);
+      const val = 0.08 + 0.92 * Math.sin(0.5 * Math.PI * u);
       gainParam.linearRampToValueAtTime(val, now + fadeInSec * u);
     }
   }

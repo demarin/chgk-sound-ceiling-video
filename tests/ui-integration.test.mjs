@@ -570,7 +570,7 @@ describe("ChGK Stage 02 UI, Engines & Integration Contracts", () => {
     assert.ok(operatorJs.includes("audioEngine.preloadAllAudio()"));
   });
 
-  it("enforces Stage 12 instant start, <=320ms crossfade fade-in, cos^2 fade-out, Echo-Dust tail & ducking, and 1500ms video cap", async () => {
+  it("enforces Stage 12 instant start, <=550ms crossfade fade-in, cos^2 fade-out, Echo-Dust tail & ducking, and 1500ms video cap", async () => {
     function createStage12MockAudioContext() {
       const gains = [];
       const convolvers = [];
@@ -745,7 +745,7 @@ describe("ChGK Stage 02 UI, Engines & Integration Contracts", () => {
         "CROSSFADE from ended/null outgoing must start immediately at 1.0 without fade-in ramp",
       );
 
-      // 3. Active CROSSFADE with fadeDurationMs = 7000 -> incoming 0.18->1.0 in <=0.32s, outgoing cos^2 over 7.0s, 0 echo tails
+      // 3. Active CROSSFADE with fadeDurationMs = 7000 -> incoming 0.08->1.0 in <=0.55s, outgoing cos^2 over 7.0s, 0 echo tails
       const gainsBeforeCrossfade = mockCtx.gains.length;
       engine.executeCommand({
         type: "CROSSFADE",
@@ -772,9 +772,10 @@ describe("ChGK Stage 02 UI, Engines & Integration Contracts", () => {
       const volchokVoiceGain = mockCtx.gains[gainsBeforeCrossfade];
       const volchokSet = volchokVoiceGain.gain.events.filter((e) => e.kind === "set" && e.atTime === 10);
       const volchokRamps = volchokVoiceGain.gain.events.filter((e) => e.kind === "linear");
-      assert.ok(volchokSet.some((e) => Math.abs(e.val - 0.18) < 1e-6));
+      assert.ok(volchokSet.some((e) => Math.abs(e.val - 0.08) < 1e-6));
       assert.equal(volchokRamps.length, 8);
-      assert.ok(volchokRamps[volchokRamps.length - 1].atTime <= 10.32 + 1e-6);
+      assert.ok(volchokRamps[volchokRamps.length - 1].atTime <= 10.55 + 1e-6);
+      assert.ok(volchokRamps[volchokRamps.length - 1].atTime >= 10.50);
       assert.ok(Math.abs(volchokRamps[volchokRamps.length - 1].val - 1.0) < 1e-6);
 
       // 4. Second-click FADE_OUT_TO_IDLE (fadeDurationMs=4000, echoCutMs=1200) -> dry cut at +1.245, Echo-Dust tail, then ducking
