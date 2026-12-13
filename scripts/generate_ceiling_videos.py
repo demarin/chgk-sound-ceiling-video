@@ -2271,6 +2271,75 @@ def shader_crystal_owl(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
     return (sun_bunnies + chandelier_core) * g.wide_mask[:, :, None]
 
 
+_RNG_AF = np.random.default_rng(791)
+_AF_N = 115
+_AF_PH = _RNG_AF.uniform(0.0, 1.0, _AF_N).astype(np.float32)
+_AF_ANG0 = _RNG_AF.uniform(0.0, TAU, _AF_N).astype(np.float32)
+_AF_RAD0 = _RNG_AF.uniform(0.14, 0.36, _AF_N).astype(np.float32)
+_AF_RAD_SPAN = _RNG_AF.uniform(0.45, 0.92, _AF_N).astype(np.float32)
+_AF_SPIN = _RNG_AF.uniform(-0.55, 0.55, _AF_N).astype(np.float32)
+_AF_SZ = _RNG_AF.uniform(0.011, 0.032, _AF_N).astype(np.float32)
+_AF_HUE = _RNG_AF.integers(0, 3, _AF_N)
+
+
+def shader_award_fanfare(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
+    """
+    Фанфары награждения (14s seamless loop) — Ceremonial golden laurel wreath ribbons
+    gracefully embracing the central ceiling rosette + gently rising champagne, imperial-gold,
+    and rose-bronze stardust bokeh motes.
+    """
+    p1 = TAU * tau
+    p2 = TAU * 2.0 * tau
+
+    # Two mirrored ceremonial laurel-wreath light arcs around r ~ 0.42..0.68
+    # Modulated with 6 soft leaf-plume undulations that ripple gently upward toward the crown
+    leaf_ripple_a = 0.055 * np.sin(6.0 * g.theta - p2) + 0.028 * np.cos(3.0 * g.theta + p1)
+    leaf_ripple_b = 0.050 * np.cos(6.0 * g.theta + p2 + 0.8) + 0.025 * np.sin(4.0 * g.theta - p1)
+
+    r_wreath_inner = 0.43 + leaf_ripple_a
+    r_wreath_outer = 0.61 + leaf_ripple_b
+
+    # Bilateral laurel symmetry: fuller on the two lateral flanks (cos^2 theta), tapering gracefully at top & bottom clasps
+    bilateral = 0.42 + 0.58 * (np.cos(g.theta + 0.18 * math.sin(p1)) ** 2)
+    plume_mod_a = (0.55 + 0.45 * np.cos(10.0 * g.theta - p2)) ** 1.6
+    plume_mod_b = (0.55 + 0.45 * np.sin(10.0 * g.theta + p2)) ** 1.6
+
+    ribbon_inner = np.exp(-(((g.r - r_wreath_inner) / 0.068) ** 2)) * bilateral * plume_mod_a * g.ang_env
+    ribbon_outer = np.exp(-(((g.r - r_wreath_outer) / 0.082) ** 2)) * bilateral * plume_mod_b * g.ang_env
+    soft_aura = np.exp(-(((g.r - 0.52) / 0.22) ** 2)) * (0.68 + 0.32 * np.sin(2.0 * g.theta - p1))
+
+    # Gentle warm medallion halo around the central ceiling rosette
+    rosette_breath = 0.84 + 0.16 * math.sin(p1)
+    rosette_halo = np.exp(-((g.r / 0.21) ** 2)) * rosette_breath * g.rosette_mask
+
+    # Rising & spiralling ceremonial champagne / gold / rose-bronze stardust bokeh
+    prog = (_AF_PH + tau) % 1.0
+    rad = _AF_RAD0 + (prog ** 0.85) * _AF_RAD_SPAN
+    ang = _AF_ANG0 + _AF_SPIN * prog + 0.08 * np.sin(p1 + _AF_ANG0)
+    px = rad * np.cos(ang) * 1.34
+    py = rad * np.sin(ang) * 0.82
+
+    fade = (np.sin(np.pi * prog) ** 1.25) * (0.65 + 0.35 * np.sin(p2 + _AF_ANG0 * 3.0))
+    palette = np.array(
+        [
+            [1.04, 0.78, 0.24],  # Imperial gold
+            [1.02, 0.92, 0.68],  # Warm champagne-platinum
+            [0.98, 0.52, 0.32],  # Ceremonial rose-bronze
+        ],
+        dtype=np.float32,
+    )
+    p_cols = (palette[_AF_HUE] * fade[:, None] * 0.86).astype(np.float32)
+    stardust = g.render_gaussian_particles(px, py, _AF_SZ * (0.78 + 0.38 * prog), p_cols)
+
+    wreath_rgb = (
+        ribbon_inner[:, :, None] * _rgb(1.00, 0.76, 0.22) * 0.92
+        + ribbon_outer[:, :, None] * _rgb(0.96, 0.54, 0.26) * 0.78
+        + soft_aura[:, :, None] * _rgb(0.62, 0.30, 0.58) * 0.34
+        + rosette_halo[:, :, None] * _rgb(1.00, 0.84, 0.44) * 0.74
+    )
+    return (wreath_rgb + stardust) * g.wide_mask[:, :, None]
+
+
 def shader_credits_macabre(g: GridGeometry, tau: float, _t: float) -> np.ndarray:
     p1 = TAU * tau
     spokes_a = (0.5 + 0.5 * np.cos(8.0 * g.theta - p1)) ** 3.6 * g.ang_env
@@ -2320,6 +2389,7 @@ VIDEO_SPECS: List[Tuple[str, float, Callable[[GridGeometry, float, float], np.nd
     ("win_znatoki", 12.0, shader_win_znatoki),
     ("win_viewers", 14.0, shader_win_viewers),
     ("crystal_owl", 10.0, shader_crystal_owl),
+    ("award_fanfare", 14.0, shader_award_fanfare),
     ("credits_macabre", 12.0, shader_credits_macabre),
 ]
 
@@ -2382,6 +2452,8 @@ def render_clip(
         "fast",
         "-crf",
         str(crf),
+        "-aq-mode",
+        "3",
         "-maxrate",
         maxrate,
         "-bufsize",
